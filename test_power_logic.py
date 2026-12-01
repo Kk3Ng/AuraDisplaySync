@@ -7,6 +7,45 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 
 
+class ProfileStabilityTests(unittest.TestCase):
+    def test_disabled_dynamic_effect_must_persist_with_same_devices(self):
+        profile=power_sync.ProfileStability()
+        online=frozenset({('RAM','5')})
+        profile.observe(('100','1',online),1)
+        profile.observe(('100','0',online),2)
+        self.assertEqual(profile.due,17)
+        profile.observe(('100','0',online),4)
+        self.assertEqual(profile.due,17)
+        profile.observe(('100','1',online),6)
+        self.assertIsNone(profile.due)
+
+    def test_hotplug_and_dark_mode_do_not_schedule_a_repair(self):
+        profile=power_sync.ProfileStability()
+        online=frozenset({('RAM','5')})
+        attached=online|{('WDL_Mouse','48')}
+        profile.observe(('100','1',online),1)
+        profile.observe(('100','0',attached),2)
+        self.assertIsNone(profile.due)
+        profile.observe(('100','1',attached),3)
+        profile.observe(('1','0',attached),4)
+        self.assertIsNone(profile.due)
+
+    def test_recovery_is_published_once_per_display_cycle(self):
+        intent=power_sync.DisplayIntent()
+        started=intent.publish(1)
+        self.assertIsNone(intent.publish(1,repair=True))
+        intent.record(started,True)
+        repair=intent.publish(1,repair=True)
+        self.assertTrue(intent.is_repair(repair))
+        intent.record(repair,True)
+        self.assertIsNone(intent.publish(1,repair=True))
+        intent.publish(0)
+        self.assertIsNone(intent.publish(1,repair=True))
+        wake=intent.publish(1)
+        intent.record(wake,True)
+        self.assertIsNotNone(intent.publish(1,repair=True))
+
+
 class NotificationTests(unittest.TestCase):
     def test_notification_validation(self):
         for value in (0,1,2):
@@ -64,6 +103,9 @@ class RecoveryTests(unittest.TestCase):
         def check(self,revision):
             pass
 
+        def is_repair(self,revision):
+            return revision==2
+
     def run_events(self,updates,apply,**kwargs):
         timeline=self.Timeline(updates)
         records=[]
@@ -87,6 +129,15 @@ class RecoveryTests(unittest.TestCase):
             waits,records=self.run_events([(1,0),None,None,None,(2,None)],apply)
         self.assertEqual(waits,[None,3,10,30,None])
         self.assertEqual(len(records),4)
+
+    def test_starry_repair_failure_does_not_retry(self):
+        def repair(check):
+            raise RuntimeError('模拟奥创恢复失败')
+        with self.assertLogs(level='WARNING'):
+            waits,records=self.run_events([(2,1),(3,None)],lambda *_:self.fail('误用了显示器联动'),
+                                          confirm=lambda *_:self.fail('不应启动复核'),repair=repair)
+        self.assertEqual(waits,[None,None])
+        self.assertEqual(records,[(2,1,'模拟奥创恢复失败',None)])
 
     def test_off_on_off_uses_only_latest_target_after_settle(self):
         calls=[]

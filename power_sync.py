@@ -39,14 +39,23 @@ class DisplayIntent:
         self._condition=threading.Condition()
         self._revision=0
         self._state=None
+        self._applied=False
+        self._repair_revision=None
 
-    def publish(self,state):
+    def publish(self,state,*,repair=False):
         # Windows 的半亮状态与亮屏同属一个目标。
         state=None if state is None else int(state!=0)
         with self._condition:
-            if self._revision and state==self._state:
+            if repair:
+                if state!=1 or self._state!=1 or not self._applied or self._repair_revision is not None:
+                    return None
+                self._repair_revision=self._revision+1
+            elif self._revision and state==self._state:
                 return None
+            else:
+                self._repair_revision=None
             self._state=state
+            self._applied=False
             self._revision+=1
             self._condition.notify_all()
             return self._revision
@@ -61,6 +70,42 @@ class DisplayIntent:
         with self._condition:
             if self._revision!=revision:
                 raise DisplaySuperseded()
+
+    def record(self,revision,applied):
+        with self._condition:
+            if revision==self._revision:
+                self._applied=applied
+
+    def is_repair(self,revision):
+        with self._condition:
+            return revision==self._repair_revision
+
+
+def read_profile_status(profile):
+    group=profile.find('./device[@key="Group"]')
+    mode=profile.find('./device[@key="Group"]/scene[@key="S0"]/mode')
+    if profile.findtext('header')!='ASUS_AURA' or group is None or mode is None:
+        raise ValueError('Aura 配置尚未就绪。')
+    devices=frozenset((device.get('key'),device.text) for device in profile.findall('connecteddevice'))
+    return mode.get('key'),group.findtext('isenabled'),devices
+
+
+class ProfileStability:
+    """跟踪同一批设备上的动态灯效是否持续关闭。"""
+    def __init__(self):
+        self.status=None
+        self.due=None
+
+    def observe(self,status,now):
+        previous=self.status
+        if status==previous:
+            return
+        self.status=status
+        self.due=None
+        # USB 热插拔和手动选择黑暗模式交给 Aura 处理。
+        if (previous is not None and previous[:2]==('100','1') and status[:2]==('100','0')
+                and status[2] and status[2]==previous[2]):
+            self.due=now+15
 
 
 class AuraProfiles:
@@ -218,7 +263,7 @@ class AuraProfiles:
         return signature(actual)==signature(desired)
 
     @staticmethod
-    def _apply(obj, profile, script=None, restart_dynamic=False, dark=False, check=_unconditional):
+    def _apply(obj, profile, script=None, restart_dynamic=False, dark=False, check=_unconditional, attempts=2):
         import pythoncom
         check()
         tree=ET.fromstring(profile)
@@ -255,7 +300,7 @@ class AuraProfiles:
         func.text='1'
         xml=ET.tostring(tree,encoding='unicode')
         expected=[x.get('key') for x in tree.findall('.//mode')]
-        for attempt in range(2):
+        for attempt in range(attempts):
             check()
             if not matching:
                 obj._oleobj_.InvokeTypes(1,0,pythoncom.DISPATCH_PROPERTYPUT,(pythoncom.VT_EMPTY,0),((pythoncom.VT_BSTR,1),(pythoncom.VT_BSTR,1)),'Group',xml)
@@ -278,7 +323,7 @@ class AuraProfiles:
                 if matching and script_matches():return
                 if time.monotonic()>=deadline:break
                 time.sleep(.5)
-            if not attempt:logging.warning('Aura 暂未切换到目标模式，重新提交一次配置%s','和动态脚本' if dynamic else '')
+            if attempt+1<attempts:logging.warning('Aura 暂未切换到目标模式，重新提交一次配置%s','和动态脚本' if dynamic else '')
         raise RuntimeError(f'Aura 完整配置校验失败：期望模式 {expected}，实际 {current}；请检查同步设备和灯效参数。')
 
     def dark(self,check=_unconditional):
@@ -322,6 +367,20 @@ class AuraProfiles:
         check()
         self.pending.unlink(missing_ok=True)
 
+    def repair_starry(self,check):
+        check()
+        observed=read_profile_status(ET.parse(PROFILE).getroot())
+        if observed[:2]!=('100','0') or not self._starry(SCRIPT.read_text(encoding='utf-8')):
+            return
+        obj=self._mediator()
+        current=ET.fromstring(obj.get_QueryAllDeviceStatus())
+        check()
+        if read_profile_status(current)!=observed:
+            return
+        profile,script=self._restore_pair(current)
+        if self._starry(script):
+            self._apply(obj,profile,script,check=check,restart_dynamic=True,attempts=1)
+
     def confirm(self,state,check):
         # COM 返回后，较早的 ASUS 操作仍可能迟到。只复核亮暗，允许用户换另一个亮灯效果。
         check()
@@ -363,7 +422,7 @@ def decode_power_setting(raw):
     return value if value in (0,1,2) else None
 
 def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,settle=0,
-                         retry_delays=(3,10,30),audit_delays=(2,6,20)):
+                         retry_delays=(3,10,30),audit_delays=(2,6,20),repair=None):
     """每个设备独立应用最新版本。过时结果、后续命令、重试和读回复核都作废。"""
     request=intent.wait_after(0)
     while request[1] is not None:
@@ -373,8 +432,9 @@ def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,s
             if newer is not None:
                 request=newer
                 continue
-        retries=iter(retry_delays)
-        audits=iter(audit_delays if confirm is not None else ())
+        repairing=repair is not None and intent.is_repair(revision)
+        retries=iter(() if repairing else retry_delays)
+        audits=iter(audit_delays if confirm is not None and not repairing else ())
         reviewing=False
 
         def check():
@@ -386,6 +446,8 @@ def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,s
                 if reviewing:
                     if not confirm(state,check):
                         raise RuntimeError('亮暗状态被迟到的操作改写，重新同步最新目标')
+                elif repairing:
+                    repair(check)
                 else:
                     apply(state,check)
                 check()
@@ -436,6 +498,7 @@ def watch_display(worker):
         raise ctypes.WinError(stop_error)
     kernel.ResetEvent.argtypes=[wintypes.HANDLE];kernel.ResetEvent(stop)
     intent=DisplayIntent()
+    profile=ProfileStability()
     thread=threading.Thread(target=worker,args=(intent,),name='display-events')
     LRESULT=ctypes.c_ssize_t
     WNDPROC=ctypes.WINFUNCTYPE(LRESULT,wintypes.HWND,wintypes.UINT,ctypes.c_size_t,ctypes.c_ssize_t)
@@ -453,7 +516,8 @@ def watch_display(worker):
             value=decode_power_setting(ctypes.string_at(lparam,24))
             if value is not None:
                 state=int(value!=0)
-                intent.publish(state)
+                if intent.publish(state) is not None:
+                    profile.due=None
             return 1
         return user.DefWindowProcW(hwnd,message,wparam,lparam)
     kernel.GetModuleHandleW.argtypes=[wintypes.LPCWSTR];kernel.GetModuleHandleW.restype=wintypes.HMODULE
@@ -468,9 +532,17 @@ def watch_display(worker):
     user.PeekMessageW.argtypes=[ctypes.POINTER(wintypes.MSG),wintypes.HWND,wintypes.UINT,wintypes.UINT,wintypes.UINT]
     user.DispatchMessageW.argtypes=[ctypes.POINTER(wintypes.MSG)];user.DispatchMessageW.restype=LRESULT
     user.MsgWaitForMultipleObjects.argtypes=[wintypes.DWORD,ctypes.POINTER(wintypes.HANDLE),wintypes.BOOL,wintypes.DWORD,wintypes.DWORD]
+    user.MsgWaitForMultipleObjects.restype=wintypes.DWORD
     user.UnregisterClassW.argtypes=[wintypes.LPCWSTR,wintypes.HINSTANCE]
+    kernel.FindFirstChangeNotificationW.argtypes=[wintypes.LPCWSTR,wintypes.BOOL,wintypes.DWORD]
+    kernel.FindFirstChangeNotificationW.restype=wintypes.HANDLE
+    kernel.FindNextChangeNotification.argtypes=[wintypes.HANDLE]
+    kernel.FindCloseChangeNotification.argtypes=[wintypes.HANDLE]
     registered=False
     hwnd=notification=None
+    profile_watch=None
+    profile_stamp=None
+    profile_check=None
     started=False
     try:
         if not user.RegisterClassW(ctypes.byref(wc)):raise ctypes.WinError(ctypes.get_last_error())
@@ -480,17 +552,53 @@ def watch_display(worker):
         guid=ctypes.create_string_buffer(DISPLAY_GUID.bytes_le)
         notification=user.RegisterPowerSettingNotification(hwnd,ctypes.byref(guid),0)
         if not notification:raise ctypes.WinError(ctypes.get_last_error())
+        profile_watch=kernel.FindFirstChangeNotificationW(str(PROFILE.parent),False,0x11)
+        if profile_watch in (None,ctypes.c_void_p(-1).value):
+            logging.warning('无法监听 Aura 配置变更：%s',ctypes.WinError(ctypes.get_last_error()))
+            profile_watch=None
+        else:
+            profile_check=time.monotonic()
         thread.start()
         started=True
-        handles=(wintypes.HANDLE*1)(stop)
         msg=wintypes.MSG()
         while True:
-            result=user.MsgWaitForMultipleObjects(1,handles,False,0xffffffff,0x04ff)
+            now=time.monotonic()
+            if profile_check is not None and now>=profile_check:
+                profile_check=None
+                try:
+                    stamp=PROFILE.stat().st_mtime_ns
+                    if stamp!=profile_stamp:
+                        profile.observe(read_profile_status(ET.parse(PROFILE).getroot()),now)
+                        profile_stamp=stamp
+                except (OSError,ET.ParseError,ValueError):
+                    # Aura 可能正在替换配置文件，等待下一次文件通知。
+                    pass
+            if profile.due is not None and now>=profile.due:
+                profile.due=None
+                try:
+                    if read_profile_status(ET.parse(PROFILE).getroot())==profile.status:
+                        if intent.publish(1,repair=True) is not None:
+                            logging.info('Aura 动态灯效持续关闭，检查是否可以恢复星夜。')
+                except (OSError,ET.ParseError,ValueError):
+                    pass
+            deadline=min((due for due in (profile_check,profile.due) if due is not None),default=None)
+            timeout=0xffffffff if deadline is None else max(1,int(1000*(deadline-now)))
+            sources=(stop,profile_watch) if profile_watch else (stop,)
+            handles=(wintypes.HANDLE*len(sources))(*sources)
+            result=user.MsgWaitForMultipleObjects(len(sources),handles,False,timeout,0x04ff)
             if result==0:break
             if result==0xffffffff:raise ctypes.WinError(ctypes.get_last_error())
+            if result==1 and profile_watch:
+                if not kernel.FindNextChangeNotification(profile_watch):
+                    logging.warning('Aura 配置变更监听已中断：%s',ctypes.WinError(ctypes.get_last_error()))
+                    kernel.FindCloseChangeNotification(profile_watch)
+                    profile_watch=None
+                if profile_check is None:profile_check=time.monotonic()+.65
+                continue
             while user.PeekMessageW(ctypes.byref(msg),None,0,0,1):
                 user.TranslateMessage(ctypes.byref(msg));user.DispatchMessageW(ctypes.byref(msg))
     finally:
+        if profile_watch:kernel.FindCloseChangeNotification(profile_watch)
         if notification:user.UnregisterPowerSettingNotification(notification)
         if hwnd:user.DestroyWindow(hwnd)
         if registered:user.UnregisterClassW(name,instance_handle)
@@ -513,8 +621,12 @@ def run_background():
                     aura.restore(force=True, check=check)
                 else:
                     aura.dark(check=check)
-            process_power_events(intent, apply, record_state, label="Aura", settle=.4,
-                                 confirm=aura.confirm, cleanup=aura.restore)
+            def record(revision,state,error,delay):
+                intent.record(revision,error is None)
+                record_state(revision,state,error,delay)
+
+            process_power_events(intent, apply, record, label="Aura", settle=.4,
+                                 confirm=aura.confirm, cleanup=aura.restore, repair=aura.repair_starry)
         finally:
             pythoncom.CoUninitialize()
     return watch_display(worker)

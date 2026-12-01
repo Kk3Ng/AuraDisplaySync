@@ -4,11 +4,15 @@
 
 先让它在你的电脑上分别记住「我喜欢这样亮」和「现在该熄灯」。之后启动监听，Windows 通知主显示器熄灭时，它就请 ASUS LightingService 切到暗色预设。屏幕唤醒或进入调暗状态时，它恢复亮灯配置。动态灯效连同脚本一起恢复，并读取服务返回的状态核对。刚熄屏就碰到鼠标？后来的亮屏通知优先，旧请求会让位。
 
+亮屏期间，键鼠重新接入时由 Aura 处理。若设备列表保持稳定且星夜意外关闭至少 15 秒，监听器在本轮亮屏期间最多尝试恢复一次。
+
 ### Why it exists
 
 Your monitor goes to sleep, but the RGB in your PC is still wide awake. Shutting the machine down would interrupt an overnight job. Opening Armoury Crate twice a day to turn everything off and then rebuild your favorite effect gets old quickly. This Windows utility ties lighting to the monitor’s power state. Capture your own lit and dark presets once, then start the watcher when you want them to follow the screen.
 
 On wake, the controller restores the saved profile and, for animated effects, its script. It checks what LightingService actually applied and can retry when a device is slow to respond. It accounts for a keyboard or mouse being offline during a transition. Compatibility depends on your installation exposing the local ASUS LightingService COM interface used by the tool.
+
+Aura handles keyboard and mouse reconnections. If Starry Night stays disabled for at least 15 seconds while the monitor is on and the device list stays stable, the watcher can try to restore it once per display-on cycle.
 
 ## Set it up on your PC
 
