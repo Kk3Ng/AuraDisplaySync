@@ -18,6 +18,10 @@ DISPLAY_GUID = uuid.UUID('6fe69556-704a-47a0-8f24-c28d936fda47')
 PROFILE = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'LightingService' / 'LastProfile.xml'
 SCRIPT = PROFILE.parent / 'script/LastScript.xml'
 OMNI_LIGHTS = {'WDL_Keyboard', 'WDL_Mouse'}
+STARRY_DISABLED = ('100', '0')
+AURA_DARK = ('1', '0')
+WM_WTSSESSION_CHANGE = 0x02B1
+WTS_SESSION_UNLOCK = 0x8
 
 def app_data():
     override = os.environ.get("AURA_DISPLAY_SYNC_DATA")
@@ -47,7 +51,7 @@ class DisplayIntent:
         state=None if state is None else int(state!=0)
         with self._condition:
             if repair:
-                if state!=1 or self._state!=1 or not self._applied or self._repair_revision is not None:
+                if state!=1 or self._state!=1 or not self._applied:
                     return None
                 self._repair_revision=self._revision+1
             elif self._revision and state==self._state:
@@ -91,10 +95,21 @@ def read_profile_status(profile):
 
 
 class ProfileStability:
-    """跟踪同一批设备上的动态灯效是否持续关闭。"""
+    """在设备和配置稳定后，恢复解锁时被覆盖的星夜。"""
     def __init__(self):
         self.status=None
         self.due=None
+        self.unlock_until=-float('inf')
+        self.repaired=False
+
+    def display_changed(self):
+        self.due=None
+        self.repaired=False
+
+    def unlock(self,now):
+        if self.status is not None and self.status[:2]==('100','1'):
+            self.unlock_until=now+60
+            self.repaired=False
 
     def observe(self,status,now):
         previous=self.status
@@ -102,9 +117,14 @@ class ProfileStability:
             return
         self.status=status
         self.due=None
-        # USB 热插拔和手动选择黑暗模式交给 Aura 处理。
-        if (previous is not None and previous[:2]==('100','1') and status[:2]==('100','0')
-                and status[2] and status[2]==previous[2]):
+        if status[1]=='1' and status[0]!='100':
+            self.unlock_until=-float('inf')
+        if self.repaired or not status[2]:
+            return
+        disabled=(status[:2]==STARRY_DISABLED and previous is not None
+                  and previous[:2]==('100','1') and status[2]==previous[2])
+        reset_on_unlock=(now<=self.unlock_until and status[:2] in (STARRY_DISABLED,AURA_DARK))
+        if disabled or reset_on_unlock:
             self.due=now+15
 
 
@@ -370,7 +390,7 @@ class AuraProfiles:
     def repair_starry(self,check):
         check()
         observed=read_profile_status(ET.parse(PROFILE).getroot())
-        if observed[:2]!=('100','0') or not self._starry(SCRIPT.read_text(encoding='utf-8')):
+        if observed[:2] not in (STARRY_DISABLED,AURA_DARK) or not self._starry(SCRIPT.read_text(encoding='utf-8')):
             return
         obj=self._mediator()
         current=ET.fromstring(obj.get_QueryAllDeviceStatus())
@@ -379,7 +399,7 @@ class AuraProfiles:
             return
         profile,script=self._restore_pair(current)
         if self._starry(script):
-            self._apply(obj,profile,script,check=check,restart_dynamic=True,attempts=1)
+            self._apply(obj,profile,script,check=check,restart_dynamic=True)
 
     def confirm(self,state,check):
         # COM 返回后，较早的 ASUS 操作仍可能迟到。只复核亮暗，允许用户换另一个亮灯效果。
@@ -512,12 +532,16 @@ def watch_display(worker):
         if message==0x17 and wparam:
             kernel.SetEvent(stop)
             return 0
+        if message==WM_WTSSESSION_CHANGE and wparam==WTS_SESSION_UNLOCK:
+            profile.unlock(time.monotonic())
+            logging.info('收到当前会话解锁通知，检查 Aura 星夜配置。')
+            return 0
         if message==0x218 and wparam==0x8013 and lparam:
             value=decode_power_setting(ctypes.string_at(lparam,24))
             if value is not None:
                 state=int(value!=0)
                 if intent.publish(state) is not None:
-                    profile.due=None
+                    profile.display_changed()
             return 1
         return user.DefWindowProcW(hwnd,message,wparam,lparam)
     kernel.GetModuleHandleW.argtypes=[wintypes.LPCWSTR];kernel.GetModuleHandleW.restype=wintypes.HMODULE
@@ -538,6 +562,10 @@ def watch_display(worker):
     kernel.FindFirstChangeNotificationW.restype=wintypes.HANDLE
     kernel.FindNextChangeNotification.argtypes=[wintypes.HANDLE]
     kernel.FindCloseChangeNotification.argtypes=[wintypes.HANDLE]
+    wts=ctypes.WinDLL('wtsapi32',use_last_error=True)
+    wts.WTSRegisterSessionNotification.argtypes=[wintypes.HWND,wintypes.DWORD]
+    wts.WTSUnRegisterSessionNotification.argtypes=[wintypes.HWND]
+    session_registered=False
     registered=False
     hwnd=notification=None
     profile_watch=None
@@ -552,6 +580,9 @@ def watch_display(worker):
         guid=ctypes.create_string_buffer(DISPLAY_GUID.bytes_le)
         notification=user.RegisterPowerSettingNotification(hwnd,ctypes.byref(guid),0)
         if not notification:raise ctypes.WinError(ctypes.get_last_error())
+        session_registered=wts.WTSRegisterSessionNotification(hwnd,0)
+        if not session_registered:
+            logging.warning('无法监听会话解锁：%s',ctypes.WinError(ctypes.get_last_error()))
         profile_watch=kernel.FindFirstChangeNotificationW(str(PROFILE.parent),False,0x11)
         if profile_watch in (None,ctypes.c_void_p(-1).value):
             logging.warning('无法监听 Aura 配置变更：%s',ctypes.WinError(ctypes.get_last_error()))
@@ -578,7 +609,8 @@ def watch_display(worker):
                 try:
                     if read_profile_status(ET.parse(PROFILE).getroot())==profile.status:
                         if intent.publish(1,repair=True) is not None:
-                            logging.info('Aura 动态灯效持续关闭，检查是否可以恢复星夜。')
+                            profile.repaired=True
+                            logging.info('亮屏时 Aura 星夜被改写为模式 %s，检查是否可以恢复。',profile.status[0])
                 except (OSError,ET.ParseError,ValueError):
                     pass
             deadline=min((due for due in (profile_check,profile.due) if due is not None),default=None)
@@ -599,6 +631,7 @@ def watch_display(worker):
                 user.TranslateMessage(ctypes.byref(msg));user.DispatchMessageW(ctypes.byref(msg))
     finally:
         if profile_watch:kernel.FindCloseChangeNotification(profile_watch)
+        if session_registered:wts.WTSUnRegisterSessionNotification(hwnd)
         if notification:user.UnregisterPowerSettingNotification(notification)
         if hwnd:user.DestroyWindow(hwnd)
         if registered:user.UnregisterClassW(name,instance_handle)

@@ -30,14 +30,41 @@ class ProfileStabilityTests(unittest.TestCase):
         profile.observe(('1','0',attached),4)
         self.assertIsNone(profile.due)
 
-    def test_recovery_is_published_once_per_display_cycle(self):
+    def test_unlock_detects_dark_rewrite_and_rearms_on_next_unlock(self):
+        profile=power_sync.ProfileStability()
+        online=frozenset({('RAM','5')})
+        lit=('100','1',online)
+        dark=('1','0',online|{('WDL_Mouse','48')})
+        profile.observe(lit,0)
+        profile.unlock(10)
+        profile.observe(dark,18)
+        self.assertEqual(profile.due,33)
+        profile.repaired=True
+        profile.observe(lit,39)
+        profile.observe(dark,40)
+        self.assertIsNone(profile.due)
+        profile.observe(lit,65)
+        profile.unlock(70)
+        profile.observe(dark,78)
+        self.assertEqual(profile.due,93)
+        profile.display_changed()
+        self.assertIsNone(profile.due)
+
+    def test_manual_dark_before_unlock_remains_off(self):
+        profile=power_sync.ProfileStability()
+        online=frozenset({('RAM','5')})
+        profile.observe(('100','1',online),1)
+        profile.observe(('1','0',online),2)
+        profile.unlock(3)
+        self.assertIsNone(profile.due)
+
+    def test_recovery_requires_completed_bright_display(self):
         intent=power_sync.DisplayIntent()
         started=intent.publish(1)
         self.assertIsNone(intent.publish(1,repair=True))
         intent.record(started,True)
         repair=intent.publish(1,repair=True)
         self.assertTrue(intent.is_repair(repair))
-        intent.record(repair,True)
         self.assertIsNone(intent.publish(1,repair=True))
         intent.publish(0)
         self.assertIsNone(intent.publish(1,repair=True))
