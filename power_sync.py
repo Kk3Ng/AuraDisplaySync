@@ -45,6 +45,7 @@ class DisplayIntent:
         self._state=None
         self._applied=False
         self._repair_revision=None
+        self._repair_reason=False
 
     def publish(self,state,*,repair=False):
         # Windows 的半亮状态与亮屏同属一个目标。
@@ -54,10 +55,12 @@ class DisplayIntent:
                 if state!=1 or self._state!=1 or not self._applied:
                     return None
                 self._repair_revision=self._revision+1
+                self._repair_reason=repair
             elif self._revision and state==self._state:
                 return None
             else:
                 self._repair_revision=None
+                self._repair_reason=False
             self._state=state
             self._applied=False
             self._revision+=1
@@ -84,6 +87,10 @@ class DisplayIntent:
         with self._condition:
             return revision==self._repair_revision
 
+    def repair_reason(self):
+        with self._condition:
+            return self._repair_reason
+
 
 def read_profile_status(profile):
     group=profile.find('./device[@key="Group"]')
@@ -101,10 +108,12 @@ class ProfileStability:
         self.due=None
         self.unlock_until=-float('inf')
         self.repaired=False
+        self.wdl_due=None
 
     def display_changed(self):
         self.due=None
         self.repaired=False
+        self.wdl_due=None
 
     def unlock(self,now):
         if self.status is not None and self.status[:2]==('100','1'):
@@ -117,6 +126,13 @@ class ProfileStability:
             return
         self.status=status
         self.due=None
+        if previous is not None:
+            before=OMNI_LIGHTS & {name for name,_ in previous[2]}
+            after=OMNI_LIGHTS & {name for name,_ in status[2]}
+            if before!=after and status[1]=='1' and (self.wdl_due is not None or before-after):
+                self.wdl_due=now+15
+        if status[1]!='1':
+            self.wdl_due=None
         if status[1]=='1' and status[0]!='100':
             self.unlock_until=-float('inf')
         if self.repaired or not status[2]:
@@ -401,6 +417,42 @@ class AuraProfiles:
         if self._starry(script):
             self._apply(obj,profile,script,check=check,restart_dynamic=True)
 
+    def selected_wdl(self):
+        profile,_=self._restore_pair()
+        return OMNI_LIGHTS & {node.get('key') for node in ET.fromstring(profile).findall('ingroupdevice')}
+
+    def refresh_wdl_devices(self,expected,check):
+        """使用奥创自己的刷新功能重新枚举已连接的灯光设备。"""
+        import pythoncom
+        check()
+        obj=self._mediator()
+        current=ET.fromstring(obj.get_QueryAllDeviceStatus())
+        if expected<={node.get('key') for node in current.findall('connecteddevice')}:
+            return False
+        current.find('funcid').text='8'
+        check()
+        obj._oleobj_.InvokeTypes(1,0,pythoncom.DISPATCH_PROPERTYPUT,(pythoncom.VT_EMPTY,0),
+                                ((pythoncom.VT_BSTR,1),(pythoncom.VT_BSTR,1)),
+                                'Group',ET.tostring(current,encoding='unicode'))
+        check()
+        logging.info('已请求奥创重新枚举 Windows 动态光效设备')
+        return True
+
+    def missing_wdl(self,expected,check):
+        if not expected:
+            return set()
+        check()
+        current=ET.fromstring(self._mediator().get_QueryAllDeviceStatus())
+        members={node.get('key') for node in current.findall('ingroupdevice')}
+        online={node.get('key') for node in current.findall('connecteddevice')}
+        unavailable={node.findtext('type') for node in current.findall('./wdl_state/device')
+                     if node.findtext('status')!='1'}
+        script=SCRIPT.read_text(encoding='utf-8')
+        if self._starry(script):
+            members &= self._script_devices(script)
+        check()
+        return expected-((online & members)-unavailable)
+
     def confirm(self,state,check):
         # COM 返回后，较早的 ASUS 操作仍可能迟到。只复核亮暗，允许用户换另一个亮灯效果。
         check()
@@ -604,16 +656,22 @@ def watch_display(worker):
                 except (OSError,ET.ParseError,ValueError):
                     # Aura 可能正在替换配置文件，等待下一次文件通知。
                     pass
-            if profile.due is not None and now>=profile.due:
-                profile.due=None
+            starry_due=profile.due is not None and now>=profile.due
+            wdl_due=profile.wdl_due is not None and now>=profile.wdl_due
+            if starry_due or wdl_due:
+                if starry_due:profile.due=None
+                if wdl_due:profile.wdl_due=None
                 try:
                     if read_profile_status(ET.parse(PROFILE).getroot())==profile.status:
-                        if intent.publish(1,repair=True) is not None:
-                            profile.repaired=True
-                            logging.info('亮屏时 Aura 星夜被改写为模式 %s，检查是否可以恢复。',profile.status[0])
+                        if intent.publish(1,repair='starry' if starry_due else 'wdl') is not None:
+                            if starry_due:
+                                profile.repaired=True
+                                logging.info('亮屏时 Aura 星夜被改写为模式 %s，检查是否可以恢复。',profile.status[0])
+                            else:
+                                logging.info('Aura 键鼠灯光设备列表变化后已稳定，检查同步。')
                 except (OSError,ET.ParseError,ValueError):
                     pass
-            deadline=min((due for due in (profile_check,profile.due) if due is not None),default=None)
+            deadline=min((due for due in (profile_check,profile.due,profile.wdl_due) if due is not None),default=None)
             timeout=0xffffffff if deadline is None else max(1,int(1000*(deadline-now)))
             sources=(stop,profile_watch) if profile_watch else (stop,)
             handles=(wintypes.HANDLE*len(sources))(*sources)
@@ -646,20 +704,64 @@ def run_background():
 
     def worker(intent):
         import pythoncom
+        from aura_wdl import available_omni_lights
         pythoncom.CoInitialize()
         try:
             aura = AuraProfiles()
+            last_rescan=-float('inf')
+            expected=set()
+
+            def prepare_wdl(check):
+                nonlocal last_rescan,expected
+                expected=set()
+                try:
+                    available=available_omni_lights()
+                    if available:expected=available & aura.selected_wdl()
+                    if not expected or time.monotonic()-last_rescan<30:
+                        return False
+                except (OSError,ET.ParseError,RuntimeError,ValueError,pythoncom.com_error):
+                    logging.warning('暂时无法检查 ASUS 键鼠灯光，继续同步其他设备',exc_info=True)
+                    return False
+                check()
+                scanned=aura.refresh_wdl_devices(expected,check)
+                if scanned:last_rescan=time.monotonic()
+                return scanned
+
+            def verify_wdl(check):
+                missing=aura.missing_wdl(expected,check)
+                if missing:raise RuntimeError('键鼠灯光尚未同步：'+', '.join(sorted(missing)))
+
             def apply(state, check):
                 if state:
+                    prepare_wdl(check)
                     aura.restore(force=True, check=check)
+                    verify_wdl(check)
                 else:
                     aura.dark(check=check)
+
+            def confirm(state,check):
+                if state:verify_wdl(check)
+                return aura.confirm(state,check)
+
+            def repair(check):
+                check()
+                if intent.repair_reason()=='starry':
+                    aura.repair_starry(check)
+                    verify_wdl(check)
+                    return
+                if read_profile_status(ET.parse(PROFILE).getroot())[1]!='1':return
+                refreshed=prepare_wdl(check)
+                _,enabled,devices=read_profile_status(ET.parse(PROFILE).getroot())
+                online={name for name,_ in devices}
+                if refreshed or (enabled=='1' and expected<=online and aura.missing_wdl(expected,check)):
+                    aura.restore(force=True,check=check)
+                verify_wdl(check)
             def record(revision,state,error,delay):
                 intent.record(revision,error is None)
                 record_state(revision,state,error,delay)
 
             process_power_events(intent, apply, record, label="Aura", settle=.4,
-                                 confirm=aura.confirm, cleanup=aura.restore, repair=aura.repair_starry)
+                                 confirm=confirm, cleanup=aura.restore, repair=repair)
         finally:
             pythoncom.CoUninitialize()
     return watch_display(worker)

@@ -58,6 +58,18 @@ class ProfileStabilityTests(unittest.TestCase):
         profile.unlock(3)
         self.assertIsNone(profile.due)
 
+    def test_wdl_loss_is_checked_after_stabilizing_and_cancelled_when_display_changes(self):
+        profile=power_sync.ProfileStability()
+        base={('RAM','5')}
+        keyboard={('WDL_Keyboard','47')}
+        profile.observe(('100','1',base|keyboard|{('WDL_Mouse','48')}),2)
+        profile.observe(('100','1',base),5)
+        self.assertEqual(profile.wdl_due,20)
+        profile.observe(('100','1',base|keyboard),7)
+        self.assertEqual(profile.wdl_due,22)
+        profile.display_changed()
+        self.assertIsNone(profile.wdl_due)
+
     def test_recovery_requires_completed_bright_display(self):
         intent=power_sync.DisplayIntent()
         started=intent.publish(1)
@@ -72,6 +84,57 @@ class ProfileStabilityTests(unittest.TestCase):
         intent.record(wake,True)
         self.assertIsNotNone(intent.publish(1,repair=True))
 
+
+class WdlRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def profile(online, members=None):
+        members=online if members is None else members
+        devices=''.join(f'<connecteddevice key="{name}">0</connecteddevice>' for name in online)
+        selected=''.join(f'<ingroupdevice key="{name}">0</ingroupdevice>' for name in members)
+        return ('<root><header>ASUS_AURA</header><funcid>0</funcid>'+devices+selected+
+                '<device key="Group"><isenabled>1</isenabled><scene key="S0"><mode key="100"/></scene></device></root>')
+
+    def test_rescan_uses_vendor_refresh_and_leaves_the_requested_mode_intact(self):
+        from unittest.mock import Mock
+        aura=object.__new__(power_sync.AuraProfiles)
+        obj=Mock()
+        obj.get_QueryAllDeviceStatus.return_value=self.profile({'RAM'})
+        aura._mediator=lambda:obj
+        self.assertTrue(aura.refresh_wdl_devices({'WDL_Mouse'},lambda:None))
+        _,_,_,_,_,group,xml=obj._oleobj_.InvokeTypes.call_args.args
+        self.assertEqual(group,'Group')
+        self.assertIn('<funcid>8</funcid>',xml)
+        self.assertIn('<mode key="100"',xml)
+        obj._oleobj_.reset_mock()
+        obj.get_QueryAllDeviceStatus.return_value=self.profile({'RAM','WDL_Mouse'})
+        self.assertFalse(aura.refresh_wdl_devices({'WDL_Mouse'},lambda:None))
+        obj._oleobj_.InvokeTypes.assert_not_called()
+
+    def test_online_device_without_its_starry_script_is_reported_missing(self):
+        from unittest.mock import Mock
+        aura=object.__new__(power_sync.AuraProfiles)
+        obj=Mock()
+        obj.get_QueryAllDeviceStatus.return_value=self.profile({'RAM'}|power_sync.OMNI_LIGHTS)
+        aura._mediator=lambda:obj
+        with TemporaryDirectory() as folder:
+            script=Path(folder)/'script.xml'
+            script.write_text('<root><viewport><group><device><type>WDL_Keyboard</type></device></group></viewport>'
+                              '<effectList><effect key="StarSingleEff0" /></effectList></root>',encoding='utf-8')
+            with patch.object(power_sync,'SCRIPT',script):
+                self.assertEqual(aura.missing_wdl(power_sync.OMNI_LIGHTS,lambda:None),{'WDL_Mouse'})
+
+    def test_bridge_reports_online_device_without_lighting_control(self):
+        from unittest.mock import Mock
+        aura=object.__new__(power_sync.AuraProfiles)
+        obj=Mock()
+        obj.get_QueryAllDeviceStatus.return_value=self.profile(power_sync.OMNI_LIGHTS).replace(
+            '</root>','<wdl_state><device><type>WDL_Mouse</type><status>0</status></device></wdl_state></root>')
+        aura._mediator=lambda:obj
+        with TemporaryDirectory() as folder:
+            script=Path(folder)/'script.xml'
+            script.write_text('<root />',encoding='utf-8')
+            with patch.object(power_sync,'SCRIPT',script):
+                self.assertEqual(aura.missing_wdl(power_sync.OMNI_LIGHTS,lambda:None),{'WDL_Mouse'})
 
 class NotificationTests(unittest.TestCase):
     def test_notification_validation(self):
