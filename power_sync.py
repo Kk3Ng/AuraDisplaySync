@@ -20,6 +20,8 @@ SCRIPT = PROFILE.parent / 'script/LastScript.xml'
 OMNI_LIGHTS = {'WDL_Keyboard', 'WDL_Mouse'}
 STARRY_DISABLED = ('100', '0')
 AURA_DARK = ('1', '0')
+STARRY_LIT = ('100', '1')
+RECEIVER_RESET = (STARRY_DISABLED, AURA_DARK, ('1', '1'))
 WM_WTSSESSION_CHANGE = 0x02B1
 WTS_SESSION_UNLOCK = 0x8
 
@@ -102,11 +104,13 @@ def read_profile_status(profile):
 
 
 class ProfileStability:
-    """在设备和配置稳定后，恢复解锁时被覆盖的星夜。"""
+    """在设备和配置稳定后，恢复解锁或拔接收器时被覆盖的星夜。"""
     def __init__(self):
         self.status=None
         self.due=None
         self.unlock_until=-float('inf')
+        self.unplug_until=-float('inf')
+        self.dark_since=-float('inf')
         self.repaired=False
         self.wdl_due=None
 
@@ -114,6 +118,8 @@ class ProfileStability:
         self.due=None
         self.repaired=False
         self.wdl_due=None
+        self.unplug_until=-float('inf')
+        self.dark_since=-float('inf')
 
     def unlock(self,now):
         if self.status is not None and self.status[:2]==('100','1'):
@@ -126,21 +132,35 @@ class ProfileStability:
             return
         self.status=status
         self.due=None
+        if status[:2] not in RECEIVER_RESET:
+            self.dark_since=-float('inf')
+        elif previous is not None and previous[:2]==STARRY_LIT:
+            self.dark_since=now
         if previous is not None:
-            before=OMNI_LIGHTS & {name for name,_ in previous[2]}
-            after=OMNI_LIGHTS & {name for name,_ in status[2]}
+            before_names={name for name,_ in previous[2]}
+            after_names={name for name,_ in status[2]}
+            before=OMNI_LIGHTS & before_names
+            after=OMNI_LIGHTS & after_names
+            remaining=after_names-OMNI_LIGHTS
+            receiver_lost=(remaining and remaining==before_names-OMNI_LIGHTS and bool(before-after)
+                           and after_names<=before_names)
+            if receiver_lost and (previous[:2]==STARRY_LIT or now<=self.dark_since+8):
+                self.unplug_until=now+15
+                self.repaired=False
             if before!=after and status[1]=='1' and (self.wdl_due is not None or before-after):
                 self.wdl_due=now+15
         if status[1]!='1':
             self.wdl_due=None
-        if status[1]=='1' and status[0]!='100':
+        if status[1]=='1' and status[0] not in ('1','100'):
             self.unlock_until=-float('inf')
+            self.unplug_until=-float('inf')
         if self.repaired or not status[2]:
             return
         disabled=(status[:2]==STARRY_DISABLED and previous is not None
                   and previous[:2]==('100','1') and status[2]==previous[2])
         reset_on_unlock=(now<=self.unlock_until and status[:2] in (STARRY_DISABLED,AURA_DARK))
-        if disabled or reset_on_unlock:
+        reset_on_unplug=(now<=self.unplug_until and status[:2] in RECEIVER_RESET)
+        if disabled or reset_on_unlock or reset_on_unplug:
             self.due=now+15
 
 
@@ -406,7 +426,7 @@ class AuraProfiles:
     def repair_starry(self,check):
         check()
         observed=read_profile_status(ET.parse(PROFILE).getroot())
-        if observed[:2] not in (STARRY_DISABLED,AURA_DARK) or not self._starry(SCRIPT.read_text(encoding='utf-8')):
+        if observed[:2] not in RECEIVER_RESET or not self._starry(SCRIPT.read_text(encoding='utf-8')):
             return
         obj=self._mediator()
         current=ET.fromstring(obj.get_QueryAllDeviceStatus())
@@ -415,6 +435,19 @@ class AuraProfiles:
             return
         profile,script=self._restore_pair(current)
         if self._starry(script):
+            self._apply(obj,profile,script,check=check,restart_dynamic=True)
+
+    def trim_starry_offline_wdl(self, check):
+        check()
+        obj=self._mediator()
+        profile=obj.get_QueryAllDeviceStatus()
+        check()
+        mode,enabled,devices=read_profile_status(ET.fromstring(profile))
+        online={name for name,_ in devices}
+        if (mode,enabled)!=STARRY_LIT:
+            return
+        script=SCRIPT.read_text(encoding='utf-8')
+        if self._starry(script) and self._script_devices(script) & (OMNI_LIGHTS-online):
             self._apply(obj,profile,script,check=check,restart_dynamic=True)
 
     def selected_wdl(self):
@@ -755,6 +788,8 @@ def run_background():
                 online={name for name,_ in devices}
                 if refreshed or (enabled=='1' and expected<=online and aura.missing_wdl(expected,check)):
                     aura.restore(force=True,check=check)
+                elif enabled=='1' and expected<=online:
+                    aura.trim_starry_offline_wdl(check)
                 verify_wdl(check)
             def record(revision,state,error,delay):
                 intent.record(revision,error is None)

@@ -8,6 +8,32 @@ from pathlib import Path
 
 
 class ProfileStabilityTests(unittest.TestCase):
+    def test_receiver_removal_recovers_starry_for_remaining_devices(self):
+        remaining={('RAM','5'),('Mainboard','0')}
+        connected=remaining|{('WDL_Keyboard','47'),('WDL_Mouse','48')}
+        for observations in (
+            [(('1','0',remaining),6)],
+            [(('100','1',remaining),4),(('1','0',remaining),6)],
+            [(('1','0',connected),4),(('1','0',remaining),6)],
+            [(('1','1',remaining),6)],
+        ):
+            with self.subTest(observations=observations):
+                profile=power_sync.ProfileStability()
+                profile.observe(('100','1',connected),1)
+                for status,now in observations:profile.observe(status,now)
+                self.assertEqual(profile.due,21)
+                profile.display_changed()
+                self.assertIsNone(profile.due)
+
+    def test_receiver_removal_keeps_a_previously_selected_dark_scene(self):
+        profile=power_sync.ProfileStability()
+        remaining={('RAM','5'),('Mainboard','0')}
+        connected=remaining|{('WDL_Keyboard','47'),('WDL_Mouse','48')}
+        profile.observe(('100','1',connected),1)
+        profile.observe(('1','0',connected),2)
+        profile.observe(('1','0',remaining),30)
+        self.assertIsNone(profile.due)
+
     def test_disabled_dynamic_effect_must_persist_with_same_devices(self):
         profile=power_sync.ProfileStability()
         online=frozenset({('RAM','5')})
@@ -135,6 +161,26 @@ class WdlRecoveryTests(unittest.TestCase):
             script.write_text('<root />',encoding='utf-8')
             with patch.object(power_sync,'SCRIPT',script):
                 self.assertEqual(aura.missing_wdl(power_sync.OMNI_LIGHTS,lambda:None),{'WDL_Mouse'})
+
+    def test_retargets_live_starry_script_only_when_it_references_an_unplugged_device(self):
+        from unittest.mock import Mock
+        aura=object.__new__(power_sync.AuraProfiles)
+        obj=Mock()
+        obj.get_QueryAllDeviceStatus.return_value=self.profile({'RAM'})
+        aura._mediator=lambda:obj
+        script_xml=('<root><viewport><group><device><type>WDL_Mouse</type></device></group></viewport>'
+                    '<effectList><effect key="StarSingleEff0" /></effectList></root>')
+        check=lambda:None
+        with TemporaryDirectory() as folder:
+            script=Path(folder)/'script.xml'
+            script.write_text(script_xml,encoding='utf-8')
+            with patch.object(power_sync,'SCRIPT',script),patch.object(aura,'_apply') as apply:
+                aura.trim_starry_offline_wdl(check)
+                apply.assert_called_once_with(obj,self.profile({'RAM'}),script_xml,check=check,restart_dynamic=True)
+                apply.reset_mock()
+                obj.get_QueryAllDeviceStatus.return_value=self.profile({'RAM','WDL_Mouse'})
+                aura.trim_starry_offline_wdl(check)
+                apply.assert_not_called()
 
 class NotificationTests(unittest.TestCase):
     def test_notification_validation(self):

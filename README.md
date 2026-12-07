@@ -8,6 +8,8 @@
 
 使用 ROG OMNI 接收器时，若 Windows 动态光效已启用、键鼠属于保存的同步组，而 Aura 暂未识别它们，监听器会请求 Aura 重新枚举设备。亮屏恢复会检查键鼠同步组、星夜脚本和桥接提供的灯光可用状态。检测到缺失会在日志中报告。
 
+亮屏时拔掉接收器，如果 Aura 重扫导致星夜被关闭，监听器会等待设备列表稳定，再为仍在线的设备恢复星夜。接收器离线时，亮屏恢复只使用仍在线的灯光设备。
+
 ### Why it exists
 
 Your monitor goes to sleep, but the RGB in your PC is still wide awake. Shutting the machine down would interrupt an overnight job. Opening Armoury Crate twice a day to turn everything off and then rebuild your favorite effect gets old quickly. This Windows utility ties lighting to the monitor’s power state. Capture your own lit and dark presets once, then start the watcher when you want them to follow the screen.
