@@ -50,7 +50,10 @@ def capture(kind, aura, script_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["capture-on", "capture-off", "watch", "stop", "restore"])
+    parser.add_argument("--keep-lit", action="store_true", help="While watching, restore the saved effect if the lights turn off with the display still on.")
     args = parser.parse_args()
+    if args.keep_lit and args.action != "watch":
+        parser.error("--keep-lit is only available with watch.")
     if args.action == "stop":
         power_sync.stop_background()
         return
@@ -63,7 +66,7 @@ def main():
             parser.error("Run capture-off before watch.")
         logging.basicConfig(level=logging.INFO, format="%(message)s")
         logging.info("Starting the monitor listener. Run 'aura_controller.py stop' in another elevated terminal to finish.")
-        result = power_sync.run_background()
+        result = power_sync.run_background(keep_lit=True) if args.keep_lit else power_sync.run_background()
         if result.get("already_running"):
             logging.info("The lighting watcher is already running in this Windows session.")
     else:

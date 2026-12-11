@@ -10,6 +10,8 @@
 
 亮屏时拔掉接收器，如果 Aura 重扫导致星夜被关闭，监听器会等待设备列表稳定，再为仍在线的设备恢复星夜。接收器离线时，亮屏恢复只使用仍在线的灯光设备。
 
+若奥创在正常使用中反复把整组灯切成黑暗，可以用 `python aura_controller.py watch --keep-lit`。此模式只在显示器亮着时定期核对灯组，确认熄灭后恢复已保存的灯效。奥创里手动选择黑暗也会触发恢复，临时手动关灯可先停止监听。其他亮灯效果可照常切换。
+
 ### Why it exists
 
 Your monitor goes to sleep, but the RGB in your PC is still wide awake. Shutting the machine down would interrupt an overnight job. Opening Armoury Crate twice a day to turn everything off and then rebuild your favorite effect gets old quickly. This Windows utility ties lighting to the monitor’s power state. Capture your own lit and dark presets once, then start the watcher when you want them to follow the screen.

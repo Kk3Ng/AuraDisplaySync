@@ -45,6 +45,14 @@ class CaptureTests(unittest.TestCase):
             main()
             watch.assert_called_once_with()
 
+    def test_watch_explicitly_enables_keep_lit(self):
+        (self.aura.folder / 'off-profile.xml').touch()
+        with patch('sys.argv',['aura_controller','watch','--keep-lit']), \
+             patch('power_sync.AuraProfiles',return_value=self.aura), \
+             patch('power_sync.run_background') as watch:
+            main()
+            watch.assert_called_once_with(keep_lit=True)
+
     def test_manual_restore_reapplies_the_lit_preset(self):
         with patch("sys.argv", ["aura_controller", "restore"]), patch("power_sync.AuraProfiles", return_value=self.aura):
             main()

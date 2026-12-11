@@ -248,6 +248,41 @@ class RecoveryTests(unittest.TestCase):
         power_sync.process_power_events(timeline,apply,lambda *state:records.append(state),label='测试',**kwargs)
         return timeline.timeouts,records
 
+    def test_repairs_multiple_delayed_blackouts_and_stops_monitoring_when_display_turns_off(self):
+        from unittest.mock import Mock
+        confirm=Mock(side_effect=[True,False,False,True,False,False])
+        apply=Mock()
+        maintain=lambda check:power_sync.maintain_lighting(confirm,apply,check)
+        events=[(1,1),None,None,None,None,(2,0),(3,None)]
+        with patch.object(power_sync.time,'sleep'),self.assertLogs(level='WARNING'):
+            timeouts,_=self.run_events(events,apply,maintain=maintain)
+        self.assertEqual([c.args[0] for c in apply.call_args_list],[1,1,1,0])
+        self.assertEqual([c.args[0] for c in confirm.call_args_list],[1]*6)
+        self.assertEqual(timeouts[1:6],[power_sync.AURA_HEALTH_INTERVAL]*5)
+        self.assertIsNone(timeouts[-1])
+
+    def test_startup_failure_keeps_trying_after_initial_retries(self):
+        from unittest.mock import Mock
+        apply=Mock(side_effect=RuntimeError('ASUS 服务未就绪'))
+        maintain=Mock(side_effect=[RuntimeError('ASUS 服务仍未就绪'),None])
+        events=[(1,1),None,None,None,(2,None)]
+        with self.assertLogs(level='WARNING'):
+            timeouts,records=self.run_events(events,apply,retry_delays=(3,),maintain=maintain)
+        self.assertEqual(timeouts,[None,3,power_sync.AURA_HEALTH_INTERVAL,power_sync.AURA_HEALTH_INTERVAL,
+                                   power_sync.AURA_HEALTH_INTERVAL])
+        self.assertEqual(maintain.call_count,2)
+        self.assertIsNone(records[-1][2])
+
+    def test_transient_darkness_and_superseded_state_are_not_overwritten(self):
+        from unittest.mock import Mock
+        restore=Mock()
+        with patch.object(power_sync.time,'sleep'):
+            power_sync.maintain_lighting(Mock(side_effect=[False,True]),restore,lambda:None)
+            with self.assertRaises(power_sync.DisplaySuperseded):
+                power_sync.maintain_lighting(Mock(return_value=False),restore,
+                                              Mock(side_effect=power_sync.DisplaySuperseded))
+        restore.assert_not_called()
+
     def test_new_power_state_supersedes_old_retry(self):
         calls=[]
         def apply(state,check):

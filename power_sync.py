@@ -21,6 +21,7 @@ OMNI_LIGHTS = {'WDL_Keyboard', 'WDL_Mouse'}
 STARRY_DISABLED = ('100', '0')
 AURA_DARK = ('1', '0')
 STARRY_LIT = ('100', '1')
+AURA_HEALTH_INTERVAL = 20
 RECEIVER_RESET = (STARRY_DISABLED, AURA_DARK, ('1', '1'))
 WM_WTSSESSION_CHANGE = 0x02B1
 WTS_SESSION_UNLOCK = 0x8
@@ -526,8 +527,19 @@ def decode_power_setting(raw):
     value=int.from_bytes(raw[20:24],'little')
     return value if value in (0,1,2) else None
 
+def maintain_lighting(confirm,restore,check):
+    if confirm(1,check):
+        return
+    # 原生服务切换场景时可能短暂报告黑暗，复核后再重新应用。
+    time.sleep(1)
+    check()
+    if not confirm(1,check):
+        logging.warning('显示器仍亮着，但 Aura 灯组持续熄灭，恢复保存的灯效')
+        restore(1,check)
+
+
 def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,settle=0,
-                         retry_delays=(3,10,30),audit_delays=(2,6,20),repair=None):
+                         retry_delays=(3,10,30),audit_delays=(2,6,20),repair=None,maintain=None):
     """每个设备独立应用最新版本。过时结果、后续命令、重试和读回复核都作废。"""
     request=intent.wait_after(0)
     while request[1] is not None:
@@ -541,6 +553,8 @@ def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,s
         retries=iter(() if repairing else retry_delays)
         audits=iter(audit_delays if confirm is not None and not repairing else ())
         reviewing=False
+        maintaining=False
+        health_interval=AURA_HEALTH_INTERVAL if state==1 and maintain is not None else None
 
         def check():
             intent.check(revision)
@@ -548,7 +562,9 @@ def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,s
         while True:
             try:
                 check()
-                if reviewing:
+                if maintaining:
+                    maintain(check)
+                elif reviewing:
                     if not confirm(state,check):
                         raise RuntimeError('亮暗状态被迟到的操作改写，重新同步最新目标')
                 elif repairing:
@@ -557,16 +573,20 @@ def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,s
                     apply(state,check)
                 check()
                 record(revision,state,None,None)
-                delay=next(audits,None)
+                delay=None if maintaining else next(audits,None)
                 reviewing=delay is not None
             except DisplaySuperseded:
                 request=intent.wait_after(revision)
                 break
             except Exception as exc:
-                delay=next(retries,None)
+                delay=None if maintaining else next(retries,None)
                 reviewing=False
-                logging.warning('%s 状态 %s 联动失败：%s（下次重试：%s）',label,state,exc,delay)
-                record(revision,state,str(exc),delay)
+                next_delay=health_interval if delay is None else delay
+                logging.warning('%s 状态 %s 联动失败：%s（下次重试：%s）',label,state,exc,next_delay)
+                record(revision,state,str(exc),next_delay)
+            if delay is None and health_interval is not None:
+                delay=health_interval
+                maintaining=True
             newer=intent.wait_after(revision,delay)
             if newer is not None:
                 request=newer
@@ -581,7 +601,7 @@ def record_state(revision, state, error, delay):
         logging.info("Display state %s applied (revision %s)", state, revision)
 
 
-def watch_display(worker):
+def watch_display(worker,keep_lit=False):
     kernel=ctypes.WinDLL('kernel32',use_last_error=True)
     user=ctypes.WinDLL('user32',use_last_error=True)
     kernel.SetEvent.argtypes=[wintypes.HANDLE]
@@ -665,9 +685,10 @@ def watch_display(worker):
         guid=ctypes.create_string_buffer(DISPLAY_GUID.bytes_le)
         notification=user.RegisterPowerSettingNotification(hwnd,ctypes.byref(guid),0)
         if not notification:raise ctypes.WinError(ctypes.get_last_error())
-        session_registered=wts.WTSRegisterSessionNotification(hwnd,0)
-        if not session_registered:
-            logging.warning('无法监听会话解锁：%s',ctypes.WinError(ctypes.get_last_error()))
+        if not keep_lit:
+            session_registered=wts.WTSRegisterSessionNotification(hwnd,0)
+            if not session_registered:
+                logging.warning('无法监听会话解锁：%s',ctypes.WinError(ctypes.get_last_error()))
         profile_watch=kernel.FindFirstChangeNotificationW(str(PROFILE.parent),False,0x11)
         if profile_watch in (None,ctypes.c_void_p(-1).value):
             logging.warning('无法监听 Aura 配置变更：%s',ctypes.WinError(ctypes.get_last_error()))
@@ -685,6 +706,7 @@ def watch_display(worker):
                     stamp=PROFILE.stat().st_mtime_ns
                     if stamp!=profile_stamp:
                         profile.observe(read_profile_status(ET.parse(PROFILE).getroot()),now)
+                        if keep_lit:profile.due=None
                         profile_stamp=stamp
                 except (OSError,ET.ParseError,ValueError):
                     # Aura 可能正在替换配置文件，等待下一次文件通知。
@@ -731,7 +753,7 @@ def watch_display(worker):
         kernel.CloseHandle(stop);kernel.CloseHandle(instance)
     return {'stopped':True}
 
-def run_background():
+def run_background(keep_lit=False):
     if not ctypes.windll.shell32.IsUserAnAdmin():
         raise RuntimeError("请从管理员 PowerShell 启动 Aura 监听。")
 
@@ -791,12 +813,26 @@ def run_background():
                 elif enabled=='1' and expected<=online:
                     aura.trim_starry_offline_wdl(check)
                 verify_wdl(check)
+
+            def maintain(check):
+                maintain_lighting(aura.confirm,lambda state,guard:aura.restore(force=True,check=guard),check)
+                if aura.missing_wdl(expected,check):
+                    if prepare_wdl(check):
+                        aura.restore(force=True,check=check)
+                    verify_wdl(check)
+            last_result=None
+
             def record(revision,state,error,delay):
+                nonlocal last_result
                 intent.record(revision,error is None)
-                record_state(revision,state,error,delay)
+                result=(revision,state,error,delay)
+                if result!=last_result:
+                    last_result=result
+                    record_state(*result)
 
             process_power_events(intent, apply, record, label="Aura", settle=.4,
-                                 confirm=confirm, cleanup=aura.restore, repair=repair)
+                                 confirm=confirm, cleanup=aura.restore, repair=repair,
+                                 maintain=maintain if keep_lit else None)
         finally:
             pythoncom.CoUninitialize()
-    return watch_display(worker)
+    return watch_display(worker,keep_lit=keep_lit)
