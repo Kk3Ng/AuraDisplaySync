@@ -18,13 +18,7 @@ DISPLAY_GUID = uuid.UUID('6fe69556-704a-47a0-8f24-c28d936fda47')
 PROFILE = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'LightingService' / 'LastProfile.xml'
 SCRIPT = PROFILE.parent / 'script/LastScript.xml'
 OMNI_LIGHTS = {'WDL_Keyboard', 'WDL_Mouse'}
-STARRY_DISABLED = ('100', '0')
-AURA_DARK = ('1', '0')
-STARRY_LIT = ('100', '1')
 AURA_HEALTH_INTERVAL = 20
-RECEIVER_RESET = (STARRY_DISABLED, AURA_DARK, ('1', '1'))
-WM_WTSSESSION_CHANGE = 0x02B1
-WTS_SESSION_UNLOCK = 0x8
 
 def app_data():
     override = os.environ.get("AURA_DISPLAY_SYNC_DATA")
@@ -48,7 +42,6 @@ class DisplayIntent:
         self._state=None
         self._applied=False
         self._repair_revision=None
-        self._repair_reason=False
 
     def publish(self,state,*,repair=False):
         # Windows 的半亮状态与亮屏同属一个目标。
@@ -58,12 +51,10 @@ class DisplayIntent:
                 if state!=1 or self._state!=1 or not self._applied:
                     return None
                 self._repair_revision=self._revision+1
-                self._repair_reason=repair
             elif self._revision and state==self._state:
                 return None
             else:
                 self._repair_revision=None
-                self._repair_reason=False
             self._state=state
             self._applied=False
             self._revision+=1
@@ -90,10 +81,6 @@ class DisplayIntent:
         with self._condition:
             return revision==self._repair_revision
 
-    def repair_reason(self):
-        with self._condition:
-            return self._repair_reason
-
 
 def read_profile_status(profile):
     group=profile.find('./device[@key="Group"]')
@@ -105,64 +92,26 @@ def read_profile_status(profile):
 
 
 class ProfileStability:
-    """在设备和配置稳定后，恢复解锁或拔接收器时被覆盖的星夜。"""
+    """键鼠拓扑发生变化后，等 Aura 稳定再检查动态脚本。"""
     def __init__(self):
         self.status=None
-        self.due=None
-        self.unlock_until=-float('inf')
-        self.unplug_until=-float('inf')
-        self.dark_since=-float('inf')
-        self.repaired=False
         self.wdl_due=None
 
     def display_changed(self):
-        self.due=None
-        self.repaired=False
         self.wdl_due=None
-        self.unplug_until=-float('inf')
-        self.dark_since=-float('inf')
-
-    def unlock(self,now):
-        if self.status is not None and self.status[:2]==('100','1'):
-            self.unlock_until=now+60
-            self.repaired=False
 
     def observe(self,status,now):
         previous=self.status
         if status==previous:
             return
         self.status=status
-        self.due=None
-        if status[:2] not in RECEIVER_RESET:
-            self.dark_since=-float('inf')
-        elif previous is not None and previous[:2]==STARRY_LIT:
-            self.dark_since=now
-        if previous is not None:
-            before_names={name for name,_ in previous[2]}
-            after_names={name for name,_ in status[2]}
-            before=OMNI_LIGHTS & before_names
-            after=OMNI_LIGHTS & after_names
-            remaining=after_names-OMNI_LIGHTS
-            receiver_lost=(remaining and remaining==before_names-OMNI_LIGHTS and bool(before-after)
-                           and after_names<=before_names)
-            if receiver_lost and (previous[:2]==STARRY_LIT or now<=self.dark_since+8):
-                self.unplug_until=now+15
-                self.repaired=False
-            if before!=after and status[1]=='1' and (self.wdl_due is not None or before-after):
+        before={name for name,_ in previous[2]} if previous is not None else set()
+        after={name for name,_ in status[2]}
+        if previous is not None and (before^after) & OMNI_LIGHTS:
+            if status[1]=='1' and (self.wdl_due is not None or (before-after) & OMNI_LIGHTS):
                 self.wdl_due=now+15
         if status[1]!='1':
             self.wdl_due=None
-        if status[1]=='1' and status[0] not in ('1','100'):
-            self.unlock_until=-float('inf')
-            self.unplug_until=-float('inf')
-        if self.repaired or not status[2]:
-            return
-        disabled=(status[:2]==STARRY_DISABLED and previous is not None
-                  and previous[:2]==('100','1') and status[2]==previous[2])
-        reset_on_unlock=(now<=self.unlock_until and status[:2] in (STARRY_DISABLED,AURA_DARK))
-        reset_on_unplug=(now<=self.unplug_until and status[:2] in RECEIVER_RESET)
-        if disabled or reset_on_unlock or reset_on_unplug:
-            self.due=now+15
 
 
 class AuraProfiles:
@@ -391,65 +340,81 @@ class AuraProfiles:
         if not self.pending.exists():
             profile=obj.get_QueryAllDeviceStatus()
             check()
-            if self._is_lit_profile(profile):
-                script=SCRIPT.read_text(encoding='utf-8')
-                if ET.fromstring(script).findtext('header')!='AURA_3.0':raise RuntimeError('当前 Aura 动态脚本无效，未覆盖备份。')
-                previous_path=self.folder/'on-script.xml'
-                try:
-                    previous=previous_path.read_text(encoding='utf-8')
-                    keeping_external_effects=self._starry(previous) and bool(
-                        (self._script_devices(previous) & OMNI_LIGHTS) - self._script_devices(script))
-                except (OSError,ET.ParseError):
-                    keeping_external_effects=False
-                if self._starry(script) and keeping_external_effects:
-                    logging.info('保留包含键鼠的星夜备份，当前脚本缺少外设')
-                else:
-                    (self.folder/'on-profile.xml').write_text(profile,encoding='utf-8')
-                    previous_path.write_text(script,encoding='utf-8')
-            else:
-                self._restore_pair()
-                logging.warning('当前 Aura 已是黑暗，保留原来的亮灯备份')
+            # 只有联动亲自下发的熄灯，才在后续亮屏时有权撤销。
+            if not self._is_lit_profile(profile):return
+            script=self._read_live_script()
+            self._remember_lit(profile,script)
+            check()
             self.pending.write_text(json.dumps({'saved':time.time()}),encoding='utf-8')
         # 待恢复标记只表示原灯效已保存，不能据此推断灯已经熄灭。
         # 失败时保留原灯效供重试/亮屏恢复，不在关屏期间反向点亮。
         self._apply(obj,off.read_text(encoding='utf-8'),dark=True,check=check)
 
-    def restore(self, force=False, check=_unconditional):
+    @staticmethod
+    def _read_live_script():
+        script=SCRIPT.read_text(encoding='utf-8')
+        if ET.fromstring(script).findtext('header')!='AURA_3.0':
+            raise RuntimeError('当前 Aura 动态脚本无效，未覆盖备份。')
+        return script
+
+    def _remember_lit(self,profile,script):
+        previous_path=self.folder/'on-script.xml'
+        current_devices=self._script_devices(script)
+        try:
+            previous=previous_path.read_text(encoding='utf-8')
+            missing=(self._script_devices(previous) & OMNI_LIGHTS)-current_devices if self._starry(previous) else set()
+        except (OSError,ET.ParseError):
+            missing=set()
+        # 夜魔 X 走奥创原生键盘通道，旧键盘的 Windows 动态光效通道可以被替代。
+        if 'Keyboard' in current_devices:
+            missing.discard('WDL_Keyboard')
+        if self._starry(script) and missing:
+            logging.info('保留包含离线键鼠的灯效备份')
+            return
+        (self.folder/'on-profile.xml').write_text(profile,encoding='utf-8')
+        previous_path.write_text(script,encoding='utf-8')
+
+    def follow_on(self,check=_unconditional,capture=False):
+        """恢复本程序的熄灯事务。其他来源的 Aura 当前状态保持优先。"""
+        check()
+        obj=self._mediator()
+        current=obj.get_QueryAllDeviceStatus()
+        check()
+        owned=self.pending.exists()
+        if self._is_lit_profile(current):
+            if capture or owned:
+                self._remember_lit(current,self._read_live_script())
+            check()
+            self.pending.unlink(missing_ok=True)
+            return True
+        if not owned:return False
+        self._restore_current(obj,current,check)
+        return self.confirm(1,check)
+
+    def observe_follow_state(self,state,check):
+        check()
+        current=self._mediator().get_QueryAllDeviceStatus()
+        check()
+        lit=self._is_lit_profile(current)
+        if not state and lit and self.pending.exists():
+            # 自动熄灯完成后的亮灯由外部发起，交还控制权。
+            self._remember_lit(current,self._read_live_script())
+            check()
+            self.pending.unlink(missing_ok=True)
+        return lit
+
+    def restore(self, force=False, check=_unconditional, attempts=2):
         if not force and not self.pending.exists():return
         check()
         obj=self._mediator()
-        profile,script=self._restore_pair(ET.fromstring(obj.get_QueryAllDeviceStatus()))
+        self._restore_current(obj,obj.get_QueryAllDeviceStatus(),check,attempts)
+
+    def _restore_current(self,obj,current,check,attempts=2):
+        profile,script=self._restore_pair(ET.fromstring(current))
         # 配置文件相同不等于动态引擎仍在运行，亮屏/开机要重新提交脚本。
-        self._apply(obj,profile,script,restart_dynamic=True,check=check)
+        self._apply(obj,profile,script,restart_dynamic=True,check=check,attempts=attempts)
         check()
         self.pending.unlink(missing_ok=True)
-
-    def repair_starry(self,check):
-        check()
-        observed=read_profile_status(ET.parse(PROFILE).getroot())
-        if observed[:2] not in RECEIVER_RESET or not self._starry(SCRIPT.read_text(encoding='utf-8')):
-            return
-        obj=self._mediator()
-        current=ET.fromstring(obj.get_QueryAllDeviceStatus())
-        check()
-        if read_profile_status(current)!=observed:
-            return
-        profile,script=self._restore_pair(current)
-        if self._starry(script):
-            self._apply(obj,profile,script,check=check,restart_dynamic=True)
-
-    def trim_starry_offline_wdl(self, check):
-        check()
-        obj=self._mediator()
-        profile=obj.get_QueryAllDeviceStatus()
-        check()
-        mode,enabled,devices=read_profile_status(ET.fromstring(profile))
-        online={name for name,_ in devices}
-        if (mode,enabled)!=STARRY_LIT:
-            return
-        script=SCRIPT.read_text(encoding='utf-8')
-        if self._starry(script) and self._script_devices(script) & (OMNI_LIGHTS-online):
-            self._apply(obj,profile,script,check=check,restart_dynamic=True)
 
     def selected_wdl(self):
         profile,_=self._restore_pair()
@@ -527,17 +492,6 @@ def decode_power_setting(raw):
     value=int.from_bytes(raw[20:24],'little')
     return value if value in (0,1,2) else None
 
-def maintain_lighting(confirm,restore,check):
-    if confirm(1,check):
-        return
-    # 原生服务切换场景时可能短暂报告黑暗，复核后再重新应用。
-    time.sleep(1)
-    check()
-    if not confirm(1,check):
-        logging.warning('显示器仍亮着，但 Aura 灯组持续熄灭，恢复保存的灯效')
-        restore(1,check)
-
-
 def process_power_events(intent,apply,record,*,label,confirm=None,cleanup=None,settle=0,
                          retry_delays=(3,10,30),audit_delays=(2,6,20),repair=None,maintain=None):
     """每个设备独立应用最新版本。过时结果、后续命令、重试和读回复核都作废。"""
@@ -601,7 +555,7 @@ def record_state(revision, state, error, delay):
         logging.info("Display state %s applied (revision %s)", state, revision)
 
 
-def watch_display(worker,keep_lit=False):
+def watch_display(worker):
     kernel=ctypes.WinDLL('kernel32',use_last_error=True)
     user=ctypes.WinDLL('user32',use_last_error=True)
     kernel.SetEvent.argtypes=[wintypes.HANDLE]
@@ -637,10 +591,6 @@ def watch_display(worker,keep_lit=False):
         if message==0x17 and wparam:
             kernel.SetEvent(stop)
             return 0
-        if message==WM_WTSSESSION_CHANGE and wparam==WTS_SESSION_UNLOCK:
-            profile.unlock(time.monotonic())
-            logging.info('收到当前会话解锁通知，检查 Aura 星夜配置。')
-            return 0
         if message==0x218 and wparam==0x8013 and lparam:
             value=decode_power_setting(ctypes.string_at(lparam,24))
             if value is not None:
@@ -667,10 +617,6 @@ def watch_display(worker,keep_lit=False):
     kernel.FindFirstChangeNotificationW.restype=wintypes.HANDLE
     kernel.FindNextChangeNotification.argtypes=[wintypes.HANDLE]
     kernel.FindCloseChangeNotification.argtypes=[wintypes.HANDLE]
-    wts=ctypes.WinDLL('wtsapi32',use_last_error=True)
-    wts.WTSRegisterSessionNotification.argtypes=[wintypes.HWND,wintypes.DWORD]
-    wts.WTSUnRegisterSessionNotification.argtypes=[wintypes.HWND]
-    session_registered=False
     registered=False
     hwnd=notification=None
     profile_watch=None
@@ -685,10 +631,6 @@ def watch_display(worker,keep_lit=False):
         guid=ctypes.create_string_buffer(DISPLAY_GUID.bytes_le)
         notification=user.RegisterPowerSettingNotification(hwnd,ctypes.byref(guid),0)
         if not notification:raise ctypes.WinError(ctypes.get_last_error())
-        if not keep_lit:
-            session_registered=wts.WTSRegisterSessionNotification(hwnd,0)
-            if not session_registered:
-                logging.warning('无法监听会话解锁：%s',ctypes.WinError(ctypes.get_last_error()))
         profile_watch=kernel.FindFirstChangeNotificationW(str(PROFILE.parent),False,0x11)
         if profile_watch in (None,ctypes.c_void_p(-1).value):
             logging.warning('无法监听 Aura 配置变更：%s',ctypes.WinError(ctypes.get_last_error()))
@@ -706,27 +648,19 @@ def watch_display(worker,keep_lit=False):
                     stamp=PROFILE.stat().st_mtime_ns
                     if stamp!=profile_stamp:
                         profile.observe(read_profile_status(ET.parse(PROFILE).getroot()),now)
-                        if keep_lit:profile.due=None
                         profile_stamp=stamp
                 except (OSError,ET.ParseError,ValueError):
                     # Aura 可能正在替换配置文件，等待下一次文件通知。
                     pass
-            starry_due=profile.due is not None and now>=profile.due
-            wdl_due=profile.wdl_due is not None and now>=profile.wdl_due
-            if starry_due or wdl_due:
-                if starry_due:profile.due=None
-                if wdl_due:profile.wdl_due=None
+            if profile.wdl_due is not None and now>=profile.wdl_due:
+                profile.wdl_due=None
                 try:
                     if read_profile_status(ET.parse(PROFILE).getroot())==profile.status:
-                        if intent.publish(1,repair='starry' if starry_due else 'wdl') is not None:
-                            if starry_due:
-                                profile.repaired=True
-                                logging.info('亮屏时 Aura 星夜被改写为模式 %s，检查是否可以恢复。',profile.status[0])
-                            else:
-                                logging.info('Aura 键鼠灯光设备列表变化后已稳定，检查同步。')
+                        if intent.publish(1,repair=True) is not None:
+                            logging.info('Aura 键鼠灯光设备列表变化后已稳定，检查同步。')
                 except (OSError,ET.ParseError,ValueError):
                     pass
-            deadline=min((due for due in (profile_check,profile.due,profile.wdl_due) if due is not None),default=None)
+            deadline=min((due for due in (profile_check,profile.wdl_due) if due is not None),default=None)
             timeout=0xffffffff if deadline is None else max(1,int(1000*(deadline-now)))
             sources=(stop,profile_watch) if profile_watch else (stop,)
             handles=(wintypes.HANDLE*len(sources))(*sources)
@@ -744,7 +678,6 @@ def watch_display(worker,keep_lit=False):
                 user.TranslateMessage(ctypes.byref(msg));user.DispatchMessageW(ctypes.byref(msg))
     finally:
         if profile_watch:kernel.FindCloseChangeNotification(profile_watch)
-        if session_registered:wts.WTSUnRegisterSessionNotification(hwnd)
         if notification:user.UnregisterPowerSettingNotification(notification)
         if hwnd:user.DestroyWindow(hwnd)
         if registered:user.UnregisterClassW(name,instance_handle)
@@ -788,38 +721,19 @@ def run_background(keep_lit=False):
 
             def apply(state, check):
                 if state:
-                    prepare_wdl(check)
-                    aura.restore(force=True, check=check)
-                    verify_wdl(check)
+                    owned_restore=aura.pending.exists() and not aura.confirm(1,check)
+                    if owned_restore:prepare_wdl(check)
+                    if aura.follow_on(check,capture=True) and owned_restore:verify_wdl(check)
                 else:
                     aura.dark(check=check)
 
             def confirm(state,check):
-                if state:verify_wdl(check)
-                return aura.confirm(state,check)
-
-            def repair(check):
-                check()
-                if intent.repair_reason()=='starry':
-                    aura.repair_starry(check)
-                    verify_wdl(check)
-                    return
-                if read_profile_status(ET.parse(PROFILE).getroot())[1]!='1':return
-                refreshed=prepare_wdl(check)
-                _,enabled,devices=read_profile_status(ET.parse(PROFILE).getroot())
-                online={name for name,_ in devices}
-                if refreshed or (enabled=='1' and expected<=online and aura.missing_wdl(expected,check)):
-                    aura.restore(force=True,check=check)
-                elif enabled=='1' and expected<=online:
-                    aura.trim_starry_offline_wdl(check)
-                verify_wdl(check)
+                aura.observe_follow_state(state,check)
+                return True
 
             def maintain(check):
-                maintain_lighting(aura.confirm,lambda state,guard:aura.restore(force=True,check=guard),check)
-                if aura.missing_wdl(expected,check):
-                    if prepare_wdl(check):
-                        aura.restore(force=True,check=check)
-                    verify_wdl(check)
+                if aura.pending.exists():apply(1,check)
+                else:confirm(1,check)
             last_result=None
 
             def record(revision,state,error,delay):
@@ -831,8 +745,8 @@ def run_background(keep_lit=False):
                     record_state(*result)
 
             process_power_events(intent, apply, record, label="Aura", settle=.4,
-                                 confirm=confirm, cleanup=aura.restore, repair=repair,
+                                 confirm=confirm, cleanup=aura.follow_on, repair=maintain,
                                  maintain=maintain if keep_lit else None)
         finally:
             pythoncom.CoUninitialize()
-    return watch_display(worker,keep_lit=keep_lit)
+    return watch_display(worker)

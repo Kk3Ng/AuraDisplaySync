@@ -4,13 +4,11 @@
 
 先让它在你的电脑上分别记住「我喜欢这样亮」和「现在该熄灯」。之后启动监听，Windows 通知主显示器熄灭时，它就请 ASUS LightingService 切到暗色预设。屏幕唤醒或进入调暗状态时，它恢复亮灯配置。动态灯效连同脚本一起恢复，并读取服务返回的状态核对。刚熄屏就碰到鼠标？后来的亮屏通知优先，旧请求会让位。
 
-亮屏期间，键鼠重新接入时由 Aura 处理。解锁时若原来是星夜，随后 60 秒内被改为黑暗并持续 15 秒，监听器会尝试恢复一次。平时手动选择黑暗会保留。星夜仍被选中但被停用时，也会在设备列表稳定后尝试恢复一次。
+手动灯效优先。监听器只恢复自己随息屏关闭的灯光。你在奥创手动选择黑暗后，黑暗会跨息屏、亮屏和监听器重启保留。手动选择其他亮灯效果后，下次自动关灯会记住该效果。
 
-使用 ROG OMNI 接收器时，若 Windows 动态光效已启用、键鼠属于保存的同步组，而 Aura 暂未识别它们，监听器会请求 Aura 重新枚举设备。亮屏恢复会检查键鼠同步组、星夜脚本和桥接提供的灯光可用状态。检测到缺失会在日志中报告。
+使用 ROG OMNI 接收器时，若 Windows 动态光效已启用且键鼠属于保存的同步组，监听器会在自动恢复时检查设备状态，必要时请求 Aura 重新枚举。键鼠保持离线时，恢复只使用仍在线的灯光设备。
 
-亮屏时拔掉接收器，如果 Aura 重扫导致星夜被关闭，监听器会等待设备列表稳定，再为仍在线的设备恢复星夜。接收器离线时，亮屏恢复只使用仍在线的灯光设备。
-
-若奥创在正常使用中反复把整组灯切成黑暗，可以用 `python aura_controller.py watch --keep-lit`。此模式只在显示器亮着时定期核对灯组，确认熄灭后恢复已保存的灯效。奥创里手动选择黑暗也会触发恢复，临时手动关灯可先停止监听。其他亮灯效果可照常切换。
+`python aura_controller.py watch --keep-lit` 会继续重试由监听器自己开启的恢复流程，手动黑暗仍优先。Aura 对手动选择的黑暗和服务自行切入的黑暗返回相同的状态，因此来源不明时保留当前灯效。
 
 ### Why it exists
 
@@ -18,7 +16,7 @@ Your monitor goes to sleep, but the RGB in your PC is still wide awake. Shutting
 
 On wake, the controller restores the saved profile and, for animated effects, its script. It checks what LightingService actually applied and can retry when a device is slow to respond. It accounts for a keyboard or mouse being offline during a transition. Compatibility depends on your installation exposing the local ASUS LightingService COM interface used by the tool.
 
-Aura handles keyboard and mouse reconnections. If Starry Night stays disabled for at least 15 seconds while the monitor is on and the device list stays stable, the watcher can try to restore it once per display-on cycle.
+Manual effects take priority. Waking the display restores lighting only when the watcher turned it off. A manual Dark selection stays in effect across monitor power cycles and watcher restarts.
 
 ## Set it up on your PC
 

@@ -50,7 +50,7 @@ def capture(kind, aura, script_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["capture-on", "capture-off", "watch", "stop", "restore"])
-    parser.add_argument("--keep-lit", action="store_true", help="While watching, restore the saved effect if the lights turn off with the display still on.")
+    parser.add_argument("--keep-lit", action="store_true", help="While watching, keep retrying recovery after the watcher itself turned the lights off.")
     args = parser.parse_args()
     if args.keep_lit and args.action != "watch":
         parser.error("--keep-lit is only available with watch.")

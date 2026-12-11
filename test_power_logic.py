@@ -8,82 +8,6 @@ from pathlib import Path
 
 
 class ProfileStabilityTests(unittest.TestCase):
-    def test_receiver_removal_recovers_starry_for_remaining_devices(self):
-        remaining={('RAM','5'),('Mainboard','0')}
-        connected=remaining|{('WDL_Keyboard','47'),('WDL_Mouse','48')}
-        for observations in (
-            [(('1','0',remaining),6)],
-            [(('100','1',remaining),4),(('1','0',remaining),6)],
-            [(('1','0',connected),4),(('1','0',remaining),6)],
-            [(('1','1',remaining),6)],
-        ):
-            with self.subTest(observations=observations):
-                profile=power_sync.ProfileStability()
-                profile.observe(('100','1',connected),1)
-                for status,now in observations:profile.observe(status,now)
-                self.assertEqual(profile.due,21)
-                profile.display_changed()
-                self.assertIsNone(profile.due)
-
-    def test_receiver_removal_keeps_a_previously_selected_dark_scene(self):
-        profile=power_sync.ProfileStability()
-        remaining={('RAM','5'),('Mainboard','0')}
-        connected=remaining|{('WDL_Keyboard','47'),('WDL_Mouse','48')}
-        profile.observe(('100','1',connected),1)
-        profile.observe(('1','0',connected),2)
-        profile.observe(('1','0',remaining),30)
-        self.assertIsNone(profile.due)
-
-    def test_disabled_dynamic_effect_must_persist_with_same_devices(self):
-        profile=power_sync.ProfileStability()
-        online=frozenset({('RAM','5')})
-        profile.observe(('100','1',online),1)
-        profile.observe(('100','0',online),2)
-        self.assertEqual(profile.due,17)
-        profile.observe(('100','0',online),4)
-        self.assertEqual(profile.due,17)
-        profile.observe(('100','1',online),6)
-        self.assertIsNone(profile.due)
-
-    def test_hotplug_and_dark_mode_do_not_schedule_a_repair(self):
-        profile=power_sync.ProfileStability()
-        online=frozenset({('RAM','5')})
-        attached=online|{('WDL_Mouse','48')}
-        profile.observe(('100','1',online),1)
-        profile.observe(('100','0',attached),2)
-        self.assertIsNone(profile.due)
-        profile.observe(('100','1',attached),3)
-        profile.observe(('1','0',attached),4)
-        self.assertIsNone(profile.due)
-
-    def test_unlock_detects_dark_rewrite_and_rearms_on_next_unlock(self):
-        profile=power_sync.ProfileStability()
-        online=frozenset({('RAM','5')})
-        lit=('100','1',online)
-        dark=('1','0',online|{('WDL_Mouse','48')})
-        profile.observe(lit,0)
-        profile.unlock(10)
-        profile.observe(dark,18)
-        self.assertEqual(profile.due,33)
-        profile.repaired=True
-        profile.observe(lit,39)
-        profile.observe(dark,40)
-        self.assertIsNone(profile.due)
-        profile.observe(lit,65)
-        profile.unlock(70)
-        profile.observe(dark,78)
-        self.assertEqual(profile.due,93)
-        profile.display_changed()
-        self.assertIsNone(profile.due)
-
-    def test_manual_dark_before_unlock_remains_off(self):
-        profile=power_sync.ProfileStability()
-        online=frozenset({('RAM','5')})
-        profile.observe(('100','1',online),1)
-        profile.observe(('1','0',online),2)
-        profile.unlock(3)
-        self.assertIsNone(profile.due)
-
     def test_wdl_loss_is_checked_after_stabilizing_and_cancelled_when_display_changes(self):
         profile=power_sync.ProfileStability()
         base={('RAM','5')}
@@ -162,26 +86,6 @@ class WdlRecoveryTests(unittest.TestCase):
             with patch.object(power_sync,'SCRIPT',script):
                 self.assertEqual(aura.missing_wdl(power_sync.OMNI_LIGHTS,lambda:None),{'WDL_Mouse'})
 
-    def test_retargets_live_starry_script_only_when_it_references_an_unplugged_device(self):
-        from unittest.mock import Mock
-        aura=object.__new__(power_sync.AuraProfiles)
-        obj=Mock()
-        obj.get_QueryAllDeviceStatus.return_value=self.profile({'RAM'})
-        aura._mediator=lambda:obj
-        script_xml=('<root><viewport><group><device><type>WDL_Mouse</type></device></group></viewport>'
-                    '<effectList><effect key="StarSingleEff0" /></effectList></root>')
-        check=lambda:None
-        with TemporaryDirectory() as folder:
-            script=Path(folder)/'script.xml'
-            script.write_text(script_xml,encoding='utf-8')
-            with patch.object(power_sync,'SCRIPT',script),patch.object(aura,'_apply') as apply:
-                aura.trim_starry_offline_wdl(check)
-                apply.assert_called_once_with(obj,self.profile({'RAM'}),script_xml,check=check,restart_dynamic=True)
-                apply.reset_mock()
-                obj.get_QueryAllDeviceStatus.return_value=self.profile({'RAM','WDL_Mouse'})
-                aura.trim_starry_offline_wdl(check)
-                apply.assert_not_called()
-
 class NotificationTests(unittest.TestCase):
     def test_notification_validation(self):
         for value in (0,1,2):
@@ -248,19 +152,6 @@ class RecoveryTests(unittest.TestCase):
         power_sync.process_power_events(timeline,apply,lambda *state:records.append(state),label='测试',**kwargs)
         return timeline.timeouts,records
 
-    def test_repairs_multiple_delayed_blackouts_and_stops_monitoring_when_display_turns_off(self):
-        from unittest.mock import Mock
-        confirm=Mock(side_effect=[True,False,False,True,False,False])
-        apply=Mock()
-        maintain=lambda check:power_sync.maintain_lighting(confirm,apply,check)
-        events=[(1,1),None,None,None,None,(2,0),(3,None)]
-        with patch.object(power_sync.time,'sleep'),self.assertLogs(level='WARNING'):
-            timeouts,_=self.run_events(events,apply,maintain=maintain)
-        self.assertEqual([c.args[0] for c in apply.call_args_list],[1,1,1,0])
-        self.assertEqual([c.args[0] for c in confirm.call_args_list],[1]*6)
-        self.assertEqual(timeouts[1:6],[power_sync.AURA_HEALTH_INTERVAL]*5)
-        self.assertIsNone(timeouts[-1])
-
     def test_startup_failure_keeps_trying_after_initial_retries(self):
         from unittest.mock import Mock
         apply=Mock(side_effect=RuntimeError('ASUS 服务未就绪'))
@@ -272,16 +163,6 @@ class RecoveryTests(unittest.TestCase):
                                    power_sync.AURA_HEALTH_INTERVAL])
         self.assertEqual(maintain.call_count,2)
         self.assertIsNone(records[-1][2])
-
-    def test_transient_darkness_and_superseded_state_are_not_overwritten(self):
-        from unittest.mock import Mock
-        restore=Mock()
-        with patch.object(power_sync.time,'sleep'):
-            power_sync.maintain_lighting(Mock(side_effect=[False,True]),restore,lambda:None)
-            with self.assertRaises(power_sync.DisplaySuperseded):
-                power_sync.maintain_lighting(Mock(return_value=False),restore,
-                                              Mock(side_effect=power_sync.DisplaySuperseded))
-        restore.assert_not_called()
 
     def test_new_power_state_supersedes_old_retry(self):
         calls=[]
@@ -417,6 +298,67 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(obj.calls,[1,1])
 
 class StartupAuraTests(unittest.TestCase):
+    def test_manual_dark_stays_dark_across_display_changes(self):
+        from unittest.mock import Mock
+        with TemporaryDirectory() as directory:
+            aura=object.__new__(power_sync.AuraProfiles)
+            aura.folder=Path(directory);aura.pending=aura.folder/'restore-pending.json'
+            (aura.folder/'off-profile.xml').write_text('dark')
+            obj=Mock();obj.get_QueryAllDeviceStatus.return_value=RestoreTests.profile(mode=1)
+            with patch.object(aura,'_mediator',return_value=obj),patch.object(aura,'_apply') as apply:
+                self.assertFalse(aura.follow_on(capture=True))
+                aura.dark()
+                self.assertFalse(aura.follow_on(capture=True))
+                apply.assert_not_called()
+            self.assertFalse(aura.pending.exists())
+
+    def test_manual_lit_selection_releases_existing_automatic_dark_ownership(self):
+        from unittest.mock import Mock
+        with TemporaryDirectory() as directory:
+            aura=object.__new__(power_sync.AuraProfiles)
+            aura.folder=Path(directory);aura.pending=aura.folder/'restore-pending.json'
+            aura.pending.touch()
+            current=RestoreTests.profile(mode=5)
+            obj=Mock();obj.get_QueryAllDeviceStatus.return_value=current
+            script='<root><header>AURA_3.0</header></root>'
+            with patch.object(aura,'_mediator',return_value=obj),patch.object(aura,'_apply') as apply, \
+                 patch.object(aura,'_read_live_script',return_value=script):
+                self.assertTrue(aura.observe_follow_state(0,lambda:None))
+                self.assertTrue(aura.follow_on())
+                apply.assert_not_called()
+            self.assertFalse(aura.pending.exists())
+            self.assertEqual((aura.folder/'on-profile.xml').read_text(encoding='utf-8'),current)
+
+    def test_automatic_dark_has_a_matching_restore(self):
+        from unittest.mock import Mock
+        with TemporaryDirectory() as directory:
+            aura=object.__new__(power_sync.AuraProfiles)
+            aura.folder=Path(directory);aura.pending=aura.folder/'restore-pending.json'
+            (aura.folder/'off-profile.xml').write_text('dark')
+            lit=RestoreTests.profile()
+            dark=RestoreTests.profile(mode=1)
+            obj=Mock();obj.get_QueryAllDeviceStatus.side_effect=[lit,dark,lit]
+            script='<root><header>AURA_3.0</header></root>'
+            with patch.object(aura,'_mediator',return_value=obj),patch.object(aura,'_apply') as apply, \
+                 patch.object(aura,'_read_live_script',return_value=script):
+                aura.dark()
+                self.assertTrue(aura.pending.exists())
+                self.assertTrue(aura.follow_on())
+                self.assertEqual([call.args[1] for call in apply.call_args_list],['dark',lit])
+            self.assertFalse(aura.pending.exists())
+
+    def test_native_keyboard_replaces_the_previously_saved_wdl_keyboard(self):
+        def script(keyboard):
+            return ('<root><header>AURA_3.0</header><viewport><group><device><type>'+keyboard+
+                    '</type></device><device><type>WDL_Mouse</type></device></group></viewport>'
+                    '<effectList><effect key="StarSingleEff0" /></effectList></root>')
+        with TemporaryDirectory() as directory:
+            aura=object.__new__(power_sync.AuraProfiles);aura.folder=Path(directory)
+            (aura.folder/'on-script.xml').write_text(script('WDL_Keyboard'))
+            aura._remember_lit(RestoreTests.profile(),script('Keyboard'))
+            self.assertEqual(aura._script_devices(aura._restore_pair()[1]),{'Keyboard','WDL_Mouse'})
+
+
     def test_black_current_state_does_not_overwrite_lit_backup(self):
         from unittest.mock import Mock
         with TemporaryDirectory() as directory:
@@ -430,7 +372,7 @@ class StartupAuraTests(unittest.TestCase):
             with patch.object(aura,'_mediator',return_value=obj),patch.object(aura,'_apply'):
                 aura.dark()
             self.assertEqual((aura.folder/'on-profile.xml').read_text(),profile)
-            self.assertTrue(aura.pending.exists())
+            self.assertFalse(aura.pending.exists())
 
     def test_corrupted_on_backup_falls_back_to_confirmed_starry_pair(self):
         with TemporaryDirectory() as directory:
