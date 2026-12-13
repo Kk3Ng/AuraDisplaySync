@@ -35,6 +35,80 @@ class ProfileStabilityTests(unittest.TestCase):
         self.assertIsNotNone(intent.publish(1,repair=True))
 
 
+class AzothTests(unittest.TestCase):
+    script=('<root><header>AURA_3.0</header><viewport><group><device><type>Keyboard</type>'
+            '<model>ROG AZOTH X</model></device></group></viewport>'
+            '<effectList><effect key="StarSingleEff0"/></effectList></root>')
+
+    def setUp(self):
+        from unittest.mock import Mock
+        temp=TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.aura=object.__new__(power_sync.AuraProfiles)
+        self.aura.pending=Path(temp.name)/'pending'
+        self.obj=Mock()
+        self.aura._mediator=lambda:self.obj
+        self.lit=WdlRecoveryTests.profile({'Keyboard'})
+        self.dark=self.lit.replace('key="100"','key="1"').replace('>1</isenabled>', '>0</isenabled>')
+        self.obj.get_QueryAllDeviceStatus.return_value=self.lit
+        self.aura._read_live_script=Mock(return_value=self.script)
+        self.aura._restore_pair=Mock(return_value=(self.lit,self.script))
+        self.aura._apply=Mock()
+        sleeper=patch.object(power_sync.time,'sleep')
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+
+    def test_long_owned_blackout_rescans_before_restore_only_once(self):
+        self.aura.pending.write_text('{"saved":1}')
+        self.obj.get_QueryAllDeviceStatus.side_effect=[self.dark,self.dark,self.lit,self.lit]
+        self.aura._apply.side_effect=lambda *a,**kw:self.obj._oleobj_.InvokeTypes.assert_called_once()
+        self.assertTrue(self.aura.follow_on())
+        self.assertTrue(self.aura.follow_on())
+        self.obj._oleobj_.InvokeTypes.assert_called_once()
+        self.assertIn('<funcid>8</funcid>',self.obj._oleobj_.InvokeTypes.call_args.args[-1])
+        self.aura._apply.assert_called_once()
+        self.assertEqual(self.aura._apply.call_args.args[2],self.script)
+        self.assertFalse(self.aura.pending.exists())
+
+    def test_short_or_unknown_blackout_skips_scan(self):
+        for marker in ('{}',power_sync.json.dumps({'saved':power_sync.time.time()})):
+            self.aura.pending.write_text(marker)
+            self.obj.get_QueryAllDeviceStatus.side_effect=[self.dark,self.lit]
+            self.assertTrue(self.aura.follow_on())
+        self.obj._oleobj_.InvokeTypes.assert_not_called()
+
+    def test_other_keyboard_or_offline_or_removed_skips_scan(self):
+        self.aura.pending.write_text('{"saved":1}')
+        for profile in (self.lit,self.dark.replace('Keyboard','RAM'),self.dark.replace('ingroupdevice','removed')):
+            self.aura._prepare_azoth(self.obj,profile,lambda:None)
+        self.aura._restore_pair.return_value=(self.lit,self.script.replace('AZOTH X','OTHER'))
+        self.aura._prepare_azoth(self.obj,self.dark,lambda:None)
+        self.obj._oleobj_.InvokeTypes.assert_not_called()
+
+    def test_manual_lit_choice_during_refresh_wins(self):
+        self.aura.pending.write_text('{"saved":1}')
+        other=self.lit.replace('key="100"','key="5"')
+        self.obj.get_QueryAllDeviceStatus.side_effect=[self.dark,other]
+        with patch.object(self.aura,'_remember_lit') as remember:
+            self.assertTrue(self.aura.follow_on())
+            remember.assert_called_once_with(other,self.script)
+        self.aura._apply.assert_not_called()
+        self.assertFalse(self.aura.pending.exists())
+
+    def test_new_display_event_during_scan_cancels_replay(self):
+        self.aura.pending.write_text('{"saved":1}')
+        self.obj.get_QueryAllDeviceStatus.return_value=self.dark
+        intent=power_sync.DisplayIntent()
+        revision=intent.publish(1)
+        self.obj._oleobj_.InvokeTypes.side_effect=lambda *args:intent.publish(0)
+        with self.assertRaises(power_sync.DisplaySuperseded):
+            self.aura.follow_on(lambda:intent.check(revision))
+        self.aura._apply.assert_not_called()
+        self.assertTrue(self.aura.pending.exists())
+        self.aura._prepare_azoth(self.obj,self.dark,lambda:None)
+        self.obj._oleobj_.InvokeTypes.assert_called_once()
+
+
 class WdlRecoveryTests(unittest.TestCase):
     @staticmethod
     def profile(online, members=None):

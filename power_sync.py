@@ -19,6 +19,7 @@ PROFILE = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) /
 SCRIPT = PROFILE.parent / 'script/LastScript.xml'
 OMNI_LIGHTS = {'WDL_Keyboard', 'WDL_Mouse'}
 AURA_HEALTH_INTERVAL = 20
+AZOTH_REFRESH_AFTER = 10 * 60
 
 def app_data():
     override = os.environ.get("AURA_DISPLAY_SYNC_DATA")
@@ -381,6 +382,8 @@ class AuraProfiles:
         current=obj.get_QueryAllDeviceStatus()
         check()
         owned=self.pending.exists()
+        if owned:
+            current=self._prepare_azoth(obj,current,check)
         if self._is_lit_profile(current):
             if capture or owned:
                 self._remember_lit(current,self._read_live_script())
@@ -416,26 +419,62 @@ class AuraProfiles:
         check()
         self.pending.unlink(missing_ok=True)
 
+    def _prepare_azoth(self,obj,current,check):
+        # 长时间熄灯后夜魔 X 可能仍在同步组里，但重发脚本也不会亮。
+        # 刷新本身可能切换已点亮的模式，因此只在本程序的黑暗状态下做一次。
+        try:
+            saved=json.loads(self.pending.read_text(encoding='utf-8'))['saved']
+            if time.time()-saved<AZOTH_REFRESH_AFTER or saved==getattr(self,'_last_azoth_scan',None):
+                return current
+        except (OSError,KeyError,TypeError,ValueError):
+            return current
+        tree=ET.fromstring(current)
+        group=tree.find('./device[@key="Group"]')
+        if (group is None or group.findtext('isenabled')!='0'
+                or group.find('./scene[@key="S0"]/mode[@key="1"]') is None
+                or tree.find('./connecteddevice[@key="Keyboard"]') is None
+                or tree.find('./ingroupdevice[@key="Keyboard"]') is None):
+            return current
+        profile,script=self._restore_pair(tree)
+        if (ET.fromstring(profile).find('./device[@key="Group"]/scene[@key="S0"]/mode[@key="100"]') is None
+                or not self._starry(script) or not any(
+                    n.findtext('type')=='Keyboard' and n.findtext('model')=='ROG AZOTH X'
+                    for n in ET.fromstring(script).findall('./viewport/group/device'))):
+            return current
+        check()
+        self._last_azoth_scan=saved
+        logging.info('长时间自动熄灯后，先刷新夜魔 X 的 Aura 连接再恢复星夜')
+        self._refresh_devices(obj,tree,check)
+        time.sleep(3)
+        check()
+        current=obj.get_QueryAllDeviceStatus()
+        check()
+        return current
+
     def selected_wdl(self):
         profile,_=self._restore_pair()
         return OMNI_LIGHTS & {node.get('key') for node in ET.fromstring(profile).findall('ingroupdevice')}
 
     def refresh_wdl_devices(self,expected,check):
         """使用奥创自己的刷新功能重新枚举已连接的灯光设备。"""
-        import pythoncom
         check()
         obj=self._mediator()
         current=ET.fromstring(obj.get_QueryAllDeviceStatus())
         if expected<={node.get('key') for node in current.findall('connecteddevice')}:
             return False
+        self._refresh_devices(obj,current,check)
+        logging.info('已请求奥创重新枚举 Windows 动态光效设备')
+        return True
+
+    @staticmethod
+    def _refresh_devices(obj,current,check):
+        import pythoncom
         current.find('funcid').text='8'
         check()
         obj._oleobj_.InvokeTypes(1,0,pythoncom.DISPATCH_PROPERTYPUT,(pythoncom.VT_EMPTY,0),
                                 ((pythoncom.VT_BSTR,1),(pythoncom.VT_BSTR,1)),
                                 'Group',ET.tostring(current,encoding='unicode'))
         check()
-        logging.info('已请求奥创重新枚举 Windows 动态光效设备')
-        return True
 
     def missing_wdl(self,expected,check):
         if not expected:
