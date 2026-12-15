@@ -204,6 +204,75 @@ class AzothTests(unittest.TestCase):
         self.obj._oleobj_.InvokeTypes.assert_called_once()
 
 
+    def soft_blackout(self):
+        self.aura.folder=self.aura.pending.parent
+        (self.aura.folder/'off-profile.xml').write_text(self.dark)
+        self.lit=self.lit.replace('<mode key="100"/>','<mode key="100"><led><DeviceName>Keyboard</DeviceName>'
+                                  '<color>255</color><lightness>0.500000</lightness></led></mode>')
+        self.obj.get_QueryAllDeviceStatus.return_value=self.lit
+        self.aura.dark()
+        black=self.aura._apply.call_args.args[1]
+        self.obj.get_QueryAllDeviceStatus.return_value=black
+        self.aura._apply.reset_mock()
+        return black
+
+    def test_starry_blackout_and_retry_keep_group_enabled(self):
+        black=self.soft_blackout()
+        self.assertIn('<isenabled>1</isenabled>',black)
+        self.assertIn('<mode key="1">',black)
+        self.assertIn('<color>0</color>',black)
+        self.assertIn('<lightness>0.000000</lightness>',black)
+        self.assertTrue(self.aura.confirm(0,lambda:None))
+        self.aura.dark()
+        self.assertEqual(self.aura._apply.call_args.args[1],black)
+        self.assertEqual((self.aura.folder/'on-profile.xml').read_text(),self.lit)
+
+    def test_soft_blackout_rescans_once_after_long_off(self):
+        black=self.soft_blackout()
+        self.aura.pending.write_text('{"saved":1,"soft_black":true}')
+        self.obj.get_QueryAllDeviceStatus.side_effect=[black,black,self.lit]
+        self.assertTrue(self.aura.follow_on())
+        self.obj._oleobj_.InvokeTypes.assert_called_once()
+        self.aura._apply.assert_called_once()
+        self.assertFalse(self.aura.pending.exists())
+
+    def test_stuck_black_retries_early_but_yields_to_manual_dark(self):
+        black=self.soft_blackout()
+        script=self.aura.folder/'script.xml'
+        script.write_text(self.script)
+        for interrupted in (False,True):
+            self.obj.reset_mock()
+            self.obj.get_QueryAllDeviceStatus.return_value=black
+            ticks=iter(range(100))
+            def send(code,*args):
+                if code==60:
+                    count=self.obj._oleobj_.InvokeTypes.call_count
+                    if interrupted:self.obj.get_QueryAllDeviceStatus.return_value=self.dark
+                    elif count>=4:self.obj.get_QueryAllDeviceStatus.return_value=self.lit
+            self.obj._oleobj_.InvokeTypes.side_effect=send
+            with patch.object(power_sync,'SCRIPT',script),patch.object(power_sync.time,'monotonic',side_effect=lambda:next(ticks)):
+                power_sync.AuraProfiles._apply(self.obj,self.lit,self.script,restart_dynamic=True,soft_black=True)
+            self.assertEqual(self.obj._oleobj_.InvokeTypes.call_count,2 if interrupted else 4)
+            self.assertLess(power_sync.time.sleep.call_count,3)
+
+    def test_manual_dark_supersedes_soft_blackout(self):
+        self.soft_blackout()
+        self.aura.pending.write_text('{"saved":1,"soft_black":true}')
+        self.obj.get_QueryAllDeviceStatus.return_value=self.dark
+        self.assertFalse(self.aura.follow_on())
+        self.obj._oleobj_.InvokeTypes.assert_not_called()
+        self.aura._apply.assert_not_called()
+        self.assertFalse(self.aura.pending.exists())
+
+    def test_manual_static_colour_supersedes_soft_blackout(self):
+        black=self.soft_blackout()
+        self.obj.get_QueryAllDeviceStatus.return_value=black.replace('<color>0','<color>77')
+        self.assertFalse(self.aura.confirm(0,lambda:None))
+        self.assertTrue(self.aura.follow_on())
+        self.aura._apply.assert_not_called()
+        self.assertFalse(self.aura.pending.exists())
+
+
 class WdlRecoveryTests(unittest.TestCase):
     @staticmethod
     def profile(online, members=None):

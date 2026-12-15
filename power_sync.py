@@ -167,7 +167,40 @@ class AuraProfiles:
         group=tree.find('./device[@key="Group"]')
         mode=tree.find('./device[@key="Group"]/scene[@key="S0"]/mode')
         return (tree.findtext('header')=='ASUS_AURA' and group is not None
-                and group.findtext('isenabled')=='1' and mode is not None and mode.get('key')!='1')
+                and group.findtext('isenabled')=='1' and mode is not None
+                and (mode.get('key')!='1' or any(c.text!='0' for c in mode.findall('led/color'))))
+
+    @staticmethod
+    def _black_mode(mode):
+        # 禁用整个同步组可能被奥创记成“黑暗”，之后键盘上线就会再次熄灯。
+        leds=mode.findall('led') if mode is not None else []
+        if not leds or any(led.find('color') is None for led in leds):
+            raise RuntimeError('Aura 尚未报告完整灯位，暂缓熄灯。')
+        mode.set('key','1')
+        for led in leds:
+            led.find('color').text='0'
+            for field in led:
+                if field.tag in {'hue','saturation','lightness'}:field.text='0.000000'
+
+    @staticmethod
+    def _is_black(tree):
+        group=tree.find('./device[@key="Group"]')
+        mode=tree.find('./device[@key="Group"]/scene[@key="S0"]/mode[@key="1"]')
+        if mode is None or group.findtext('isenabled')!='1':return False
+        leds=mode.findall('led')
+        return bool(leds) and all(led.findtext('color')=='0' for led in leds)
+
+    def _soft_pending(self):
+        try:return json.loads(self.pending.read_text(encoding='utf-8')).get('soft_black') is True
+        except (OSError,ValueError,AttributeError):return False
+
+    def _external_dark(self,current,check):
+        # 本程序的纯黑预设保持同步组启用。若同步组已被关闭，优先保留外部选择。
+        if not self._soft_pending():return False
+        if ET.fromstring(current).findtext('./device[@key="Group"]/isenabled')!='0':return False
+        check()
+        self.pending.unlink(missing_ok=True)
+        return True
 
     @staticmethod
     def _script_devices(script):
@@ -304,7 +337,7 @@ class AuraProfiles:
         return signature(actual)==signature(desired)
 
     @staticmethod
-    def _apply(obj, profile, script=None, restart_dynamic=False, dark=False, check=_unconditional, attempts=2, refresh_stamp=None):
+    def _apply(obj, profile, script=None, restart_dynamic=False, dark=False, check=_unconditional, attempts=2, refresh_stamp=None, soft_black=False):
         import pythoncom
         check()
         tree=ET.fromstring(profile)
@@ -326,6 +359,11 @@ class AuraProfiles:
         if absent_omni:
             logging.info('Aura 当前未枚举到 %s，仅应用在线设备的灯效',', '.join(sorted(absent_omni)))
         AuraProfiles._online_profile(tree,actual,keep_current_only=dark)
+        if soft_black and not dark and not AuraProfiles._is_black(actual):return
+        if soft_black and dark:
+            if actual.findtext('./device[@key="Group"]/isenabled')!='1':return
+            # 合并在线清单时可能又加入了带颜色的灯位。
+            AuraProfiles._black_mode(mode)
         connected={(item.get('key'),item.text) for item in tree.findall('connecteddevice')}
         if dynamic:
             script=AuraProfiles._online_script(script,{n.get('key') for n in tree.findall('ingroupdevice')})
@@ -341,35 +379,42 @@ class AuraProfiles:
         func.text='1'
         xml=ET.tostring(tree,encoding='unicode')
         expected=[x.get('key') for x in tree.findall('.//mode')]
-        def selection_changed():
-            if refresh_stamp is None:return False
+        # 刷新后服务有时在首次启动脚本时退回刚才的纯黑。只对相同的纯黑配置提前重试。
+        original=actual if soft_black and dynamic else None
+        # 键鼠重连后需要补回先前离线的设备，首次提交前的脚本可能尚未包含它们。
+        initial_match=original is not None and script_matches()
+        def selection_changed(attempt):
+            if refresh_stamp is None and original is None:return False
             current=ET.fromstring(obj.get_QueryAllDeviceStatus())
             check()
             live=current.find('./device[@key="Group"]')
             # ASUS 首次启用同步组时可能临时返回模式 1、启用 1。
             mode=current.find('./device[@key="Group"]/scene[@key="S0"]/mode')
+            changed=(refresh_stamp is not None or initial_match or attempt>0) and not script_matches()
+            if original is not None and mode is not None and mode.get('key')=='1':
+                return not AuraProfiles._group_matches(current,original) or changed
             return (live is None or live.findtext('isenabled')!='1' or mode is None
-                    or mode.get('key') not in {'1','100'} or not script_matches())
+                    or mode.get('key') not in {'1','100'} or changed)
 
         for attempt in range(attempts):
             check()
-            if refresh_stamp is not None:
-                if attempt==0:
-                    live=actual.find('./device[@key="Group"]')
-                    if (live is None or live.findtext('isenabled')!='0'
-                            or PROFILE.stat().st_mtime_ns!=refresh_stamp or not script_matches()):return
-                elif selection_changed():return
+            if refresh_stamp is not None and attempt==0:
+                live=actual.find('./device[@key="Group"]')
+                if (live is None or live.findtext('isenabled')!='0'
+                        or PROFILE.stat().st_mtime_ns!=refresh_stamp or not script_matches()):return
+            if attempt and selection_changed(attempt):return
             if not matching:
                 obj._oleobj_.InvokeTypes(1,0,pythoncom.DISPATCH_PROPERTYPUT,(pythoncom.VT_EMPTY,0),((pythoncom.VT_BSTR,1),(pythoncom.VT_BSTR,1)),'Group',xml)
                 logging.info('Aura 配置应用耗时 %.2f 秒（尝试 %s）',time.monotonic()-started,attempt+1)
             check()
             # 文件相同不保证引擎仍在运行；校验失败后的补救必须重新提交脚本。
             if dynamic and (not matching or restart_dynamic or attempt or not script_matches()):
-                if selection_changed():return
+                if selection_changed(attempt):return
                 script_started=time.monotonic()
                 obj._oleobj_.InvokeTypes(60,0,pythoncom.DISPATCH_PROPERTYPUT,(pythoncom.VT_EMPTY,0),((pythoncom.VT_BSTR,1),(pythoncom.VT_I4,1)),script,0)
                 logging.info('Aura 动态脚本恢复耗时 %.2f 秒',time.monotonic()-script_started)
-            deadline=time.monotonic()+10
+            started_check=time.monotonic()
+            deadline=started_check+10
             while True:
                 check()
                 actual=ET.fromstring(obj.get_QueryAllDeviceStatus())
@@ -379,6 +424,9 @@ class AuraProfiles:
                 if {(item.get('key'),item.text) for item in actual.findall('connecteddevice')} != connected:
                     raise RuntimeError('Aura 在线设备在应用期间变化，将使用新设备列表重试。')
                 if matching and script_matches():return
+                if soft_black and actual.findtext('./device[@key="Group"]/isenabled')=='0':return
+                if (original is not None and attempt+1<attempts and time.monotonic()-started_check>=1
+                        and AuraProfiles._group_matches(actual,original) and script_matches()):break
                 if time.monotonic()>=deadline:break
                 time.sleep(.5)
             if attempt+1<attempts:logging.warning('Aura 暂未切换到目标模式，重新提交一次配置%s','和动态脚本' if dynamic else '')
@@ -397,10 +445,24 @@ class AuraProfiles:
             script=self._read_live_script()
             self._remember_lit(profile,script)
             check()
-            self.pending.write_text(json.dumps({'saved':time.time()}),encoding='utf-8')
+            mode=ET.fromstring(profile).find('./device[@key="Group"]/scene[@key="S0"]/mode')
+            soft=(mode.get('key')=='100' and self._starry(script) and mode.find('led/color') is not None)
+            self.pending.write_text(json.dumps({'saved':time.time(),'soft_black':soft}),encoding='utf-8')
+        else:
+            soft=self._soft_pending()
+            if soft:
+                profile=obj.get_QueryAllDeviceStatus()
+                check()
+                if self._external_dark(profile,check):return
         # 待恢复标记只表示原灯效已保存，不能据此推断灯已经熄灭。
         # 失败时保留原灯效供重试/亮屏恢复，不在关屏期间反向点亮。
-        self._apply(obj,off.read_text(encoding='utf-8'),dark=True,check=check)
+        if soft:
+            tree=ET.fromstring(profile)
+            self._black_mode(tree.find('./device[@key="Group"]/scene[@key="S0"]/mode'))
+            target=ET.tostring(tree,encoding='unicode')
+        else:
+            target=off.read_text(encoding='utf-8')
+        self._apply(obj,target,dark=True,check=check,soft_black=soft)
 
     @staticmethod
     def _read_live_script():
@@ -465,6 +527,7 @@ class AuraProfiles:
         owned=self.pending.exists()
         if owned:
             current=self._prepare_azoth(obj,current,check)
+            if self._external_dark(current,check):return False
         if self._is_lit_profile(current):
             if capture or owned:
                 self._remember_lit(current,self._read_live_script())
@@ -480,6 +543,8 @@ class AuraProfiles:
         current=self._mediator().get_QueryAllDeviceStatus()
         check()
         lit=self._is_lit_profile(current)
+        if not state and not lit and self.pending.exists():
+            self._external_dark(current,check)
         if not state and lit and self.pending.exists():
             # 自动熄灯完成后的亮灯由外部发起，交还控制权。
             self._remember_lit(current,self._read_live_script())
@@ -496,7 +561,8 @@ class AuraProfiles:
     def _restore_current(self,obj,current,check,attempts=2):
         profile,script=self._restore_pair(ET.fromstring(current))
         # 配置文件相同不等于动态引擎仍在运行，亮屏/开机要重新提交脚本。
-        self._apply(obj,profile,script,restart_dynamic=True,check=check,attempts=attempts)
+        self._apply(obj,profile,script,restart_dynamic=True,check=check,attempts=attempts,
+                    soft_black=self._soft_pending())
         check()
         self.pending.unlink(missing_ok=True)
 
@@ -511,7 +577,8 @@ class AuraProfiles:
             return current
         tree=ET.fromstring(current)
         group=tree.find('./device[@key="Group"]')
-        if (group is None or group.findtext('isenabled')!='0'
+        enabled='1' if self._soft_pending() else '0'
+        if (group is None or group.findtext('isenabled')!=enabled or self._is_lit_profile(current)
                 or group.find('./scene[@key="S0"]/mode[@key="1"]') is None
                 or tree.find('./connecteddevice[@key="Keyboard"]') is None
                 or tree.find('./ingroupdevice[@key="Keyboard"]') is None):
@@ -579,10 +646,10 @@ class AuraProfiles:
         check()
         if state!=0:
             return self._is_lit_profile(profile)
-        group=ET.fromstring(profile).find('./device[@key="Group"]')
-        if group is None:return False
-        mode=group.find('./scene[@key="S0"]/mode')
-        return group.findtext('isenabled')=='0' and mode is not None and mode.get('key')=='1'
+        tree=ET.fromstring(profile)
+        return (self._is_black(tree) or
+                (tree.findtext('./device[@key="Group"]/isenabled')=='0'
+                 and tree.find('./device[@key="Group"]/scene[@key="S0"]/mode[@key="1"]') is not None))
 
 def stop_background(wait=90):
     kernel=ctypes.WinDLL('kernel32',use_last_error=True)
