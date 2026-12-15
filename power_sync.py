@@ -19,6 +19,7 @@ PROFILE = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) /
 SCRIPT = PROFILE.parent / 'script/LastScript.xml'
 OMNI_LIGHTS = {'WDL_Keyboard', 'WDL_Mouse'}
 AURA_HEALTH_INTERVAL = 20
+AURA_LOG = Path(os.environ.get('ProgramData',r'C:/ProgramData')) / 'ASUS/ARMOURY CRATE Diagnosis/LightingService/LightingService.log'
 AZOTH_REFRESH_AFTER = 10 * 60
 
 def app_data():
@@ -112,7 +113,40 @@ class ProfileStability:
             if status[1]=='1' and (self.wdl_due is not None or (before-after) & OMNI_LIGHTS):
                 self.wdl_due=now+15
         if status[1]!='1':
-            self.wdl_due=None
+            # 星夜突然熄灭。等待配置稳定后再核对原因，后续的模式变化或屏幕事件取消检查。
+            dropped=(previous is not None and previous[:2]==('100','1') and status[0] in {'1','100'} and status[1]=='0')
+            self.wdl_due=now+5 if dropped else None
+
+
+def refresh_disabled_group(stamp):
+    """只对亮转暗的异常核对一次奥创日志。证据不全或有后续操作就不干预。"""
+    from datetime import datetime
+    def timestamp(line):
+        return datetime.strptime(line[:23].decode('ascii'),'%Y-%m-%d %H:%M:%S,%f').timestamp()
+    try:
+        if not 0<=time.time()-stamp<=30:return None
+        with AURA_LOG.open('rb') as stream:
+            size=stream.seek(0,2)
+            stream.seek(max(0,size-512*1024))
+            lines=stream.read(512*1024).splitlines()
+        source=matched=None
+        for i,line in enumerate(lines):
+            if b'::RefreshDeviceManually] Out.' in line:
+                source='设备刷新',timestamp(line)
+            elif b'[LightingService_CBFunc] _profile =' in line:
+                event=b''.join(lines[i+1:i+8])
+                if b'<device_id key="0b051c25">' in event and b'<isalive>1</isalive>' in event:
+                    source='夜魔 X 上线',timestamp(line)
+            elif b'::put_SetProfile] In.' in line:
+                matched=None
+            elif source and b'::SetForS0Enabled] m_S0_enabled(1), enabled(0)' in line:
+                disabled=timestamp(line)
+                if 0<=disabled-source[1]<=0.5 and 0<=stamp-disabled<1:
+                    matched=source[0]
+                source=None
+        return matched
+    except (OSError,ValueError,OverflowError):
+        return None
 
 
 class AuraProfiles:
@@ -270,7 +304,7 @@ class AuraProfiles:
         return signature(actual)==signature(desired)
 
     @staticmethod
-    def _apply(obj, profile, script=None, restart_dynamic=False, dark=False, check=_unconditional, attempts=2):
+    def _apply(obj, profile, script=None, restart_dynamic=False, dark=False, check=_unconditional, attempts=2, refresh_stamp=None):
         import pythoncom
         check()
         tree=ET.fromstring(profile)
@@ -307,14 +341,31 @@ class AuraProfiles:
         func.text='1'
         xml=ET.tostring(tree,encoding='unicode')
         expected=[x.get('key') for x in tree.findall('.//mode')]
+        def selection_changed():
+            if refresh_stamp is None:return False
+            current=ET.fromstring(obj.get_QueryAllDeviceStatus())
+            check()
+            live=current.find('./device[@key="Group"]')
+            # ASUS 首次启用同步组时可能临时返回模式 1、启用 1。
+            mode=current.find('./device[@key="Group"]/scene[@key="S0"]/mode')
+            return (live is None or live.findtext('isenabled')!='1' or mode is None
+                    or mode.get('key') not in {'1','100'} or not script_matches())
+
         for attempt in range(attempts):
             check()
+            if refresh_stamp is not None:
+                if attempt==0:
+                    live=actual.find('./device[@key="Group"]')
+                    if (live is None or live.findtext('isenabled')!='0'
+                            or PROFILE.stat().st_mtime_ns!=refresh_stamp or not script_matches()):return
+                elif selection_changed():return
             if not matching:
                 obj._oleobj_.InvokeTypes(1,0,pythoncom.DISPATCH_PROPERTYPUT,(pythoncom.VT_EMPTY,0),((pythoncom.VT_BSTR,1),(pythoncom.VT_BSTR,1)),'Group',xml)
                 logging.info('Aura 配置应用耗时 %.2f 秒（尝试 %s）',time.monotonic()-started,attempt+1)
             check()
             # 文件相同不保证引擎仍在运行；校验失败后的补救必须重新提交脚本。
             if dynamic and (not matching or restart_dynamic or attempt or not script_matches()):
+                if selection_changed():return
                 script_started=time.monotonic()
                 obj._oleobj_.InvokeTypes(60,0,pythoncom.DISPATCH_PROPERTYPUT,(pythoncom.VT_EMPTY,0),((pythoncom.VT_BSTR,1),(pythoncom.VT_I4,1)),script,0)
                 logging.info('Aura 动态脚本恢复耗时 %.2f 秒',time.monotonic()-script_started)
@@ -374,6 +425,36 @@ class AuraProfiles:
             return
         (self.folder/'on-profile.xml').write_text(profile,encoding='utf-8')
         previous_path.write_text(script,encoding='utf-8')
+
+    def repair_refresh(self,check):
+        """在设备事件覆盖星夜后恢复一次。没有自动关灯事务，不创建待恢复标记。"""
+        check()
+        if self.pending.exists():return
+        stamp=PROFILE.stat()
+        source=refresh_disabled_group(stamp.st_mtime)
+        if not source:return
+        obj=self._mediator()
+        tree=ET.fromstring(obj.get_QueryAllDeviceStatus())
+        group=tree.find('./device[@key="Group"]')
+        mode=tree.find('./device[@key="Group"]/scene[@key="S0"]/mode')
+        if mode is None or group.findtext('isenabled')!='0' or mode.get('key') not in {'1','100'}:return
+        script=self._read_live_script()
+        if not self._starry(script) or SCRIPT.stat().st_mtime_ns>=stamp.st_mtime_ns:return
+        if mode.get('key')=='100':
+            group.find('isenabled').text='1'
+            profile=ET.tostring(tree,encoding='unicode')
+        else:
+            # 模式 1 已丢失原灯位信息。仅在原脚本与保存的亮灯预设一致时使用备份。
+            profile,saved=self._restore_pair(tree)
+            target=ET.fromstring(profile)
+            if target.find('./device[@key="Group"]/scene[@key="S0"]/mode[@key="100"]') is None:return
+            members={n.get('key') for n in tree.findall('ingroupdevice')}
+            if ET.canonicalize(self._online_script(saved,members),strip_text=True)!=ET.canonicalize(script,strip_text=True):return
+            self._online_profile(target,tree,keep_current_only=True)
+            profile=ET.tostring(target,encoding='unicode')
+        check()
+        logging.info('奥创在%s后立即禁用了星夜，尝试恢复原同步组',source)
+        self._apply(obj,profile,script,check=check,refresh_stamp=stamp.st_mtime_ns)
 
     def follow_on(self,check=_unconditional,capture=False):
         """恢复本程序的熄灯事务。其他来源的 Aura 当前状态保持优先。"""
@@ -696,7 +777,7 @@ def watch_display(worker):
                 try:
                     if read_profile_status(ET.parse(PROFILE).getroot())==profile.status:
                         if intent.publish(1,repair=True) is not None:
-                            logging.info('Aura 键鼠灯光设备列表变化后已稳定，检查同步。')
+                            logging.info('Aura 配置变化后已稳定，检查同步。')
                 except (OSError,ET.ParseError,ValueError):
                     pass
             deadline=min((due for due in (profile_check,profile.wdl_due) if due is not None),default=None)
@@ -770,6 +851,10 @@ def run_background(keep_lit=False):
                 aura.observe_follow_state(state,check)
                 return True
 
+            def repair(check):
+                aura.repair_refresh(check)
+                maintain(check)
+
             def maintain(check):
                 if aura.pending.exists():apply(1,check)
                 else:confirm(1,check)
@@ -784,7 +869,7 @@ def run_background(keep_lit=False):
                     record_state(*result)
 
             process_power_events(intent, apply, record, label="Aura", settle=.4,
-                                 confirm=confirm, cleanup=aura.follow_on, repair=maintain,
+                                 confirm=confirm, cleanup=aura.follow_on, repair=repair,
                                  maintain=maintain if keep_lit else None)
         finally:
             pythoncom.CoUninitialize()

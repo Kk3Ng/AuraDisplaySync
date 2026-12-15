@@ -35,6 +35,101 @@ class ProfileStabilityTests(unittest.TestCase):
         self.assertIsNotNone(intent.publish(1,repair=True))
 
 
+class RefreshDisabledTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from datetime import datetime
+        temp=TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root=Path(temp.name)
+        self.aura=object.__new__(power_sync.AuraProfiles)
+        self.aura.pending=root/'pending'
+        self.obj=Mock()
+        self.aura._mediator=lambda:self.obj
+        self.lit=WdlRecoveryTests.profile({'Keyboard'})
+        self.disabled=self.lit.replace('>1</isenabled>','>0</isenabled>')
+        self.dark=self.disabled.replace('key="100"','key="1"')
+        self.script=AzothTests.script
+        self.stamp=datetime(2026,1,2,12,0,0,800000).timestamp()
+        for key in ('PROFILE','SCRIPT','AURA_LOG'):
+            p=patch.object(power_sync,key,root/key)
+            p.start()
+            self.addCleanup(p.stop)
+        now=patch.object(power_sync.time,'time',return_value=self.stamp+5)
+        now.start()
+        self.addCleanup(now.stop)
+        power_sync.SCRIPT.write_text(self.script)
+        power_sync.PROFILE.write_text(self.disabled)
+        power_sync.os.utime(power_sync.SCRIPT,(self.stamp-10,self.stamp-10))
+        power_sync.os.utime(power_sync.PROFILE,(self.stamp,self.stamp))
+        power_sync.AURA_LOG.write_bytes(
+            b'2026-01-02 12:00:00,436 [RogAuraDeviceManager::RefreshDeviceManually] Out.\n'
+            b'2026-01-02 12:00:00,620 [RogAuraDeviceManager::SetForS0Enabled] m_S0_enabled(1), enabled(0)\n')
+
+    def test_disabled_starry_is_checked_once_and_manual_dark_cancels(self):
+        watcher=power_sync.ProfileStability()
+        watcher.observe(('100','0',set()),1)
+        self.assertIsNone(watcher.wdl_due)
+        watcher.observe(('100','1',set()),2)
+        watcher.observe(('100','0',set()),3)
+        watcher.observe(('100','0',set()),4)
+        self.assertEqual(watcher.wdl_due,8)
+        watcher.observe(('1','0',set()),5)
+        self.assertIsNone(watcher.wdl_due)
+
+    def test_verified_refresh_repairs_current_script_and_members(self):
+        self.obj.get_QueryAllDeviceStatus.side_effect=[self.disabled,self.disabled,self.lit,self.lit]
+        self.aura.repair_refresh(lambda:None)
+        calls=self.obj._oleobj_.InvokeTypes.call_args_list
+        self.assertEqual([c.args[0] for c in calls],[1,60])
+        self.assertIn('<isenabled>1</isenabled>',calls[0].args[-1])
+        self.assertIn('ingroupdevice key="Keyboard"',calls[0].args[-1])
+        self.assertEqual(calls[1].args[-2],self.script)
+        self.assertFalse(self.aura.pending.exists())
+
+    def test_manual_dark_new_script_and_missing_evidence_are_respected(self):
+        self.obj.get_QueryAllDeviceStatus.return_value=self.dark
+        self.aura.pending.touch()
+        self.aura.repair_refresh(lambda:None)
+        self.aura.pending.unlink()
+        self.obj.get_QueryAllDeviceStatus.return_value=self.disabled
+        power_sync.SCRIPT.touch()
+        self.aura.repair_refresh(lambda:None)
+        power_sync.os.utime(power_sync.SCRIPT,(self.stamp-10,self.stamp-10))
+        log=power_sync.AURA_LOG
+        log.write_bytes(log.read_bytes().replace(b'12:00:00,436',b'11:59:50,436'))
+        self.aura.repair_refresh(lambda:None)
+        log.unlink()
+        self.aura.repair_refresh(lambda:None)
+        self.obj._oleobj_.InvokeTypes.assert_not_called()
+
+    def test_keyboard_reconnection_repairs_only_matching_starry_backup(self):
+        log=power_sync.AURA_LOG
+        log.write_bytes(log.read_bytes().replace(b'[RogAuraDeviceManager::RefreshDeviceManually] Out.',
+            b'[LightingService_CBFunc] _profile = <?xml?>\n<root>\n<device_type key="2">\n'
+            b'<device_id key="0b051c25">\n<isalive>1</isalive>\n</device_id>\n</device_type>\n</root>'))
+        self.obj.get_QueryAllDeviceStatus.return_value=self.dark
+        self.aura._restore_pair=lambda tree:(self.lit,self.script.replace('Eff0','Eff9'))
+        self.aura.repair_refresh(lambda:None)
+        self.obj._oleobj_.InvokeTypes.assert_not_called()
+        self.aura._restore_pair=lambda tree:(self.lit,self.script)
+        self.obj.get_QueryAllDeviceStatus.side_effect=[self.dark,self.dark,self.lit,self.lit]
+        self.aura.repair_refresh(lambda:None)
+        self.assertEqual([c.args[0] for c in self.obj._oleobj_.InvokeTypes.call_args_list],[1,60])
+        log.write_bytes(log.read_bytes().replace(b'isalive>1',b'isalive>0'))
+        self.assertIsNone(power_sync.refresh_disabled_group(self.stamp))
+
+    def test_later_manual_command_cancels_repair(self):
+        log=power_sync.AURA_LOG
+        log.write_bytes(log.read_bytes()+b'2026-01-02 12:00:01,300 [CServiceMediator::put_SetProfile] In.\n')
+        self.assertIsNone(power_sync.refresh_disabled_group(self.stamp))
+
+    def test_external_dark_after_first_write_cancels_script(self):
+        self.obj.get_QueryAllDeviceStatus.side_effect=[self.disabled,self.disabled,self.dark]
+        self.aura.repair_refresh(lambda:None)
+        self.assertEqual([c.args[0] for c in self.obj._oleobj_.InvokeTypes.call_args_list],[1])
+
+
 class AzothTests(unittest.TestCase):
     script=('<root><header>AURA_3.0</header><viewport><group><device><type>Keyboard</type>'
             '<model>ROG AZOTH X</model></device></group></viewport>'
